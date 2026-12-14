@@ -140,8 +140,8 @@ test('engine refusal messages are reworded without jargon', () => {
 test('simplified console: four sections at most, Settings for administrators only', () => {
   assert.ok(T.NAV.length <= 4);
   for (const [, l] of T.NAV) assert.ok(l.split(/\s+/).length <= 3, `${l} over 3 words`);
-  assert.deepEqual(T.NAV.map(([, l]) => l), ['Home', 'Add Records', 'Transfers', 'Settings']);
-  for (const r of ['INGESTION_OPERATOR']) assert.ok(!T.SETTINGS_ROLES.includes(r), `${r} must not see Settings`);
+  assert.deepEqual(T.NAV.map(([, l]) => l), ['Home', 'Data Imports', 'Transfers', 'Settings']);
+  for (const r of ['INGESTION_OPERATOR', 'APPROVER']) assert.ok(!T.SETTINGS_ROLES.includes(r), `${r} must not see Settings`);
   for (const r of T.SETTINGS_ROLES) assert.ok(DB.ROLES[r], `unknown role ${r}`);
   for (const p of ['sources', 'mapping', 'destinations', 'audit', 'security', 'recon', 'errors', 'quality', 'lineage', 'architecture']) assert.ok(T.SETTINGS_PAGES.includes(p), `${p} is not under Settings`);
   for (const p of ['home', 'ingest', 'runs', 'run']) assert.ok(!T.SETTINGS_PAGES.includes(p), `${p} must stay open to operators`);
@@ -215,8 +215,9 @@ test('wording: NSR reads as NSIPA Registry and "by hand" as "manually", codes an
   for (const v of Object.values(T.PERM_LABELS)) assert.doesNotMatch(v, /\bNSR\b/);
 });
 
-test('roles: two labels, and only Platform Admin sees Settings', () => {
-  assert.deepEqual(Object.keys(T.ROLE_LABELS).sort(), ['INGESTION_OPERATOR', 'PLATFORM_ADMIN']);
+test('roles: three labels, and only Platform Admin sees Settings', () => {
+  assert.deepEqual(Object.keys(T.ROLE_LABELS).sort(), ['APPROVER', 'INGESTION_OPERATOR', 'PLATFORM_ADMIN']);
+  assert.equal(T.ROLE_LABELS.APPROVER, 'Approver');
   assert.equal(T.ROLE_LABELS.PLATFORM_ADMIN, 'Platform Admin');
   assert.equal(T.ROLE_LABELS.INGESTION_OPERATOR, 'Operator');
   assert.deepEqual(T.SETTINGS_ROLES, ['PLATFORM_ADMIN']);

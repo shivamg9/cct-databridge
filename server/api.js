@@ -5,6 +5,8 @@
 //   GET  /api/v1/health    liveness check
 //   /api/v1/nsr/...        outbound OpenG2P NSR webhook: households, preview, submit, deliveries
 //                          (see server/integrations/nsr/ and docs/api/nsr-webhook-integration.md)
+//   /api/v1/console/...    console sign-in, configuration, import batches and audit log (needs DATABASE_URL;
+//                          see server/console.js and server/db/schema.sql)
 //
 // Run:  node server/api.js [--seed-demo]
 // Env:  DATABRIDGE_MODE              demo (default: synthetic records only) | integration
@@ -17,6 +19,9 @@
 //       DATABRIDGE_ACCESS_LOG        default <data file>.access-log.jsonl (one line per unmasked pull)
 //       DATABRIDGE_NSR_SUBMIT_KEY    key for NSR submit, retry and reconcile (operators only)
 //       NSR_WEBHOOK_*                NSR webhook settings; off unless NSR_WEBHOOK_ENABLED=true (see nsr/config.js)
+//       DATABASE_URL                 PostgreSQL. When set, records, deliveries, configuration, batches, users and
+//                                    the audit log are stored there (the JSON files are not used)
+//       DATABRIDGE_STAGING_RETENTION_DAYS  days to keep staged row values and outbox records (default 30)
 'use strict';
 const fs = require('node:fs');
 const http = require('node:http');
@@ -26,6 +31,7 @@ const { pushRecord, pullRecords, createStore, seedFromIngestion } = require('./r
 const { nsrConfigFromEnv } = require('./integrations/nsr/config.js');
 const { createDeliveryStore } = require('./integrations/nsr/delivery-store.js');
 const { createNsrService, NsrError } = require('./integrations/nsr/delivery-service.js');
+const { createConsole } = require('./console.js');
 
 const MAX_BODY = 64 * 1024;
 const LOOPBACK = new Set(['127.0.0.1', '::1', 'localhost']);
@@ -55,7 +61,9 @@ function configFromEnv(env, argv) {
   const nsr = nsrConfigFromEnv(env, { mode, apiKey, fullAccessKey });
   // Delivery state sits next to the record store, so it lives on the same volume.
   const nsrDeliveryFile = env.NSR_WEBHOOK_DELIVERY_FILE || path.join(path.dirname(dataFile), `${mode}-nsr-deliveries.json`);
-  return { mode, host, port: Number(env.PORT || 8080), apiKey, fullAccessKey, unmaskedPull, seedDemo, dataFile, accessLog: env.DATABRIDGE_ACCESS_LOG || `${dataFile}.access-log.jsonl`, nsr, nsrDeliveryFile };
+  const retentionDays = Number(env.DATABRIDGE_STAGING_RETENTION_DAYS || 30);
+  if (!Number.isInteger(retentionDays) || retentionDays < 1) throw new Error('DATABRIDGE_STAGING_RETENTION_DAYS must be a whole number of days, at least 1.');
+  return { mode, host, port: Number(env.PORT || 8080), apiKey, fullAccessKey, unmaskedPull, seedDemo, dataFile, accessLog: env.DATABRIDGE_ACCESS_LOG || `${dataFile}.access-log.jsonl`, nsr, nsrDeliveryFile, databaseUrl: env.DATABASE_URL || null, retentionDays };
 }
 
 function createServer(opts) {
@@ -76,6 +84,8 @@ function createServer(opts) {
   const nsrSubmitKey = nsrCfg.submitKey || null;
   const deliveries = opts.deliveries || createDeliveryStore(opts.nsrDeliveryFile, opts.nsrDeliveryFile ? `${opts.nsrDeliveryFile}.audit.jsonl` : null);
   const nsr = createNsrService({ cfg: nsrCfg, records: store, deliveries, log: opts.log, now: opts.now, send: opts.nsrSend });
+  // Console API: only with a database. Without one the console works in the browser alone (nothing is saved).
+  const consoleApi = opts.db ? createConsole({ db: opts.db, log: opts.log }) : null;
 
   function send(res, status, body, headers) {
     res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Trace-Id': res.traceId, ...(headers || {}) });
@@ -113,13 +123,15 @@ function createServer(opts) {
     fs.appendFileSync(opts.accessLog, JSON.stringify(line) + '\n');
   }
 
-  function readJson(req, res, done) {
+  // limit: the console sends a whole batch at once; everything else keeps the 64 KB limit.
+  function readJson(req, res, done, limit) {
+    const max = limit || MAX_BODY;
     if (!/^application\/json\b/i.test(req.headers['content-type'] || '')) return fail(res, 415, 'UNSUPPORTED_MEDIA_TYPE', 'Content-Type must be application/json');
     let size = 0, tooBig = false;
     const chunks = [];
-    req.on('data', (c) => { size += c.length; if (size > MAX_BODY) tooBig = true; else chunks.push(c); });
+    req.on('data', (c) => { size += c.length; if (size > max) tooBig = true; else chunks.push(c); });
     req.on('end', () => {
-      if (tooBig) return fail(res, 413, 'PAYLOAD_TOO_LARGE', `Body is larger than ${MAX_BODY / 1024} KB; send one record per request`);
+      if (tooBig) return fail(res, 413, 'PAYLOAD_TOO_LARGE', limit ? `Body is larger than ${Math.round(max / 1048576)} MB` : `Body is larger than ${MAX_BODY / 1024} KB; send one record per request`);
       let body;
       try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch (e) { return fail(res, 400, 'INVALID_JSON', 'Body is not valid JSON'); }
       done(body);
@@ -207,9 +219,13 @@ function createServer(opts) {
     try {
       const url = new URL(req.url, 'http://localhost');
       if (url.pathname === '/api/v1/health') {
-        if (req.method === 'GET') return send(res, 200, { status: 'ok', mode });
+        if (req.method === 'GET') return send(res, 200, { status: 'ok', mode, database: opts.db ? 'postgresql' : 'none' });
         res.setHeader('Allow', 'GET');
         return fail(res, 405, 'METHOD_NOT_ALLOWED', 'Use GET');
+      }
+      if (url.pathname.startsWith('/api/v1/console/')) {
+        if (!consoleApi) return fail(res, 503, 'DATABASE_NOT_CONFIGURED', 'The console API needs DATABASE_URL; the console runs in the browser only.');
+        return consoleApi.handle(req, res, url, { send, fail, readJson });
       }
       const isNsr = url.pathname.startsWith('/api/v1/nsr/');
       if (url.pathname !== '/api/v1/records' && !isNsr) return fail(res, 404, 'NOT_FOUND', 'No such endpoint');
@@ -228,28 +244,55 @@ function createServer(opts) {
   server.store = store;
   server.nsr = nsr;
   server.deliveries = deliveries;
+  server.console = consoleApi;
   nsr.start();
   server.on('close', () => nsr.stop());
   return server;
 }
 
+// With DATABASE_URL: create the tables, seed the first start, and back the record and delivery stores with
+// PostgreSQL. A daily job removes staged rows and outbox records older than the retention period.
+async function withDatabase(cfg) {
+  if (!cfg.databaseUrl) return cfg;
+  const { openDb, recordStore, deliveryStore } = require('./db.js');
+  const db = await openDb(cfg.databaseUrl);
+  await db.migrate();
+  await db.seed({ mode: cfg.mode });
+  const [store, deliveries] = await Promise.all([recordStore(db), deliveryStore(db)]);
+  // One-time move from the JSON files used before PostgreSQL: only into empty tables, files left in place.
+  for (const [file, target, what] of [[cfg.dataFile, store, 'records'], [cfg.nsrDeliveryFile, deliveries, 'NSIPA deliveries']]) {
+    if (Object.keys(target.items).length || !file || !fs.existsSync(file)) continue;
+    Object.assign(target.items, JSON.parse(fs.readFileSync(file, 'utf8')));
+    await target.save();
+    console.log(`Imported ${Object.keys(target.items).length} ${what} from ${file} into PostgreSQL.`);
+  }
+  const purge = () => db.purge(cfg.retentionDays).then((n) => { if (n.rows || n.records) console.log(`Retention: removed ${n.rows} staged rows and ${n.records} outbox records older than ${cfg.retentionDays} days.`); }).catch((e) => console.error(`Retention purge failed: ${e.message}`));
+  purge();
+  setInterval(purge, 24 * 3600 * 1000).unref();
+  return { ...cfg, db, store, deliveries };
+}
+
 if (require.main === module) {
-  let cfg;
-  try { cfg = configFromEnv(process.env, process.argv); } catch (e) { console.error(e.message); process.exit(1); }
-  let server;
-  try { server = createServer(cfg); } catch (e) { console.error(e.message); process.exit(1); }
-  if (cfg.seedDemo) console.log(`Seeded ${seedFromIngestion(server.store)} synthetic records from the ingestion pipeline.`);
-  server.listen(cfg.port, cfg.host, () => {
-    console.log(`CCT DataBridge API (${cfg.mode} mode) on http://${cfg.host}:${cfg.port}/api/v1/records · store ${cfg.dataFile}`);
+  (async () => {
+    let cfg;
+    try { cfg = configFromEnv(process.env, process.argv); } catch (e) { console.error(e.message); process.exit(1); }
+    try { cfg = await withDatabase(cfg); } catch (e) { console.error(`Database: ${e.message}`); process.exit(1); }
+    let server;
+    try { server = createServer(cfg); } catch (e) { console.error(e.message); process.exit(1); }
+    if (cfg.seedDemo) console.log(`Seeded ${seedFromIngestion(server.store)} synthetic records from the ingestion pipeline.`);
+    server.listen(cfg.port, cfg.host, () => {
+    console.log(cfg.db ? `Database: PostgreSQL (staged rows kept ${cfg.retentionDays} days).` : 'Database: none (JSON files; the console saves nothing).');
+    console.log(`CCT DataBridge API (${cfg.mode} mode) on http://${cfg.host}:${cfg.port}/api/v1/records · store ${cfg.db ? 'PostgreSQL' : cfg.dataFile}`);
     if (!cfg.apiKey) console.log('DATABRIDGE_API_KEY not set: no authentication (local use only).');
     if (cfg.mode === 'demo') console.log('Demo mode: records with synthetic=false are rejected.');
     if (cfg.unmaskedPull) console.log('Demo unmasked pull is on (DATABRIDGE_UNMASKED_PULL=true): pull returns stored synthetic values.');
     if (cfg.fullAccessKey) console.log(`Unmasked pull enabled for the full-access key; logged to ${cfg.accessLog}`);
     else if (!cfg.unmaskedPull) console.log('Pull returns masked records only (no full-access key configured).');
     console.log(cfg.nsr.enabled
-      ? `NSR webhook ON: ${cfg.nsr.endpoint} (submit needs the NSR submit key; synthetic records ${cfg.nsr.allowSynthetic ? 'allowed' : 'blocked'}). Deliveries: ${cfg.nsrDeliveryFile}`
+      ? `NSR webhook ON: ${cfg.nsr.endpoint} (submit needs the NSR submit key; synthetic records ${cfg.nsr.allowSynthetic ? 'allowed' : 'blocked'}). Deliveries: ${cfg.db ? 'PostgreSQL' : cfg.nsrDeliveryFile}`
       : 'NSR webhook off (NSR_WEBHOOK_ENABLED=false): preview only, nothing is sent.');
-  });
+    });
+  })();
 }
 
-module.exports = { createServer, configFromEnv };
+module.exports = { createServer, configFromEnv, withDatabase };

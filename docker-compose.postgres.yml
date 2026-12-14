@@ -1,0 +1,28 @@
+# Optional: run PostgreSQL in Compose instead of using a database on the host (for a server without one).
+#   docker compose -f docker-compose.yml -f docker-compose.postgres.yml up -d
+# Set POSTGRES_PASSWORD in .env. The database is reachable only on the Compose network (no host port).
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: databridge
+      POSTGRES_USER: databridge
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    volumes:
+      - databridge-pg:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U databridge -d databridge"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  backend:
+    environment:
+      DATABASE_URL: postgres://databridge:${POSTGRES_PASSWORD}@postgres:5432/databridge
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+volumes:
+  databridge-pg:

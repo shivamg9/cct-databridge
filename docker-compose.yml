@@ -24,6 +24,13 @@ services:
       # Fixed off, so this stack can never send to the real NSR. To try the NSR workflow against a local
       # mock, add the override: docker compose -f docker-compose.yml -f docker-compose.nsr-mock.yml up -d
       NSR_WEBHOOK_ENABLED: "false"
+      # PostgreSQL: configuration, import batches, users, deliveries and the audit log. Set DATABASE_URL_DOCKER in .env
+      # (the local Windows/Mac database is reached as host.docker.internal). For a database in Compose instead:
+      #   docker compose -f docker-compose.yml -f docker-compose.postgres.yml up -d
+      DATABASE_URL: ${DATABASE_URL_DOCKER:?Set DATABASE_URL_DOCKER in .env (see .env.example)}
+      DATABRIDGE_STAGING_RETENTION_DAYS: ${DATABRIDGE_STAGING_RETENTION_DAYS:-30}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     volumes:
       - databridge-data:/data
     expose:

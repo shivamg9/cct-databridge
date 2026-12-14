@@ -4,8 +4,11 @@ FROM node:22-alpine
 WORKDIR /app
 
 # Only what the API loads at runtime: the server, plus the engine and generated schema it validates with.
-COPY package.json ./
-COPY server/api.js server/records.js ./server/
+# One runtime dependency: the PostgreSQL driver (pg), installed from the lock file.
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev --no-audit --no-fund && npm cache clean --force
+COPY server/api.js server/records.js server/console.js server/db.js ./server/
+COPY server/db ./server/db/
 COPY server/integrations ./server/integrations/
 COPY prototype/engine.js prototype/schema.js ./prototype/
 
@@ -15,6 +18,7 @@ VOLUME ["/data"]
 USER node
 
 # Demo mode by default. Integration mode is never enabled by this image or the compose file.
+# With DATABASE_URL set, configuration, batches, users, deliveries and the audit log are kept in PostgreSQL.
 # Pull is masked unless the deployment sets DATABRIDGE_UNMASKED_PULL=true (demo mode only).
 # The NSR webhook is off unless the deployment turns it on and supplies its secrets.
 ENV NODE_ENV=production \

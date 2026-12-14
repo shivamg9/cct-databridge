@@ -9,10 +9,12 @@
   DB.seedDemo(E);
   const S = E.state;
   const T = window.UiTerms;
-  // Mock sign-in. Two demo accounts decide what the console shows: the Operator never sees Settings,
-  // the Admin does. This only shapes the screen; the DataBridge API is still protected by its own keys.
+  // Mock sign-in. Three demo accounts decide what the console shows: the Operator never sees Settings,
+  // the Admin does, and the Approver approves import batches before they are transferred. This only shapes
+  // the screen; the DataBridge API is still protected by its own keys.
   const USERS = [
     { email: 'operator@databridge.com', password: 'Operator@123', name: 'Operator', role: 'INGESTION_OPERATOR' },
+    { email: 'approver@databridge.com', password: 'Approver@123', name: 'Approver', role: 'APPROVER' },
     { email: 'admin@databridge.com', password: 'Admin@123', name: 'Admin', role: 'PLATFORM_ADMIN' },
   ];
   const SESSION_KEY = 'databridge.user';
@@ -110,12 +112,14 @@
     reconScope: '', reconOpen: null, lineQ: '', auditQ: '', sourceForm: null, modal: null, toast: null, animating: new Set(), auto: false, payloadView: null,
     // Sent to NSIPA Registry. Keys live in this object only (page memory), never in storage.
     nsr: { key: '', submitKey: '', operator: '', cfg: null, households: null, deliveries: null, selected: [], preview: null, result: null, confirm: false, busy: false, error: null, notes: {}, auto: true },
-    // Add Records transfers not yet on the server, the latest save, and the latest automatic send. Page memory: a reload loses them.
+    // Data Imports transfers not yet on the server, the latest save, and the latest automatic send. Page memory: a reload loses them.
     unsaved: [], save: null, autoSend: null,
     // The page each list is on ({ key: { page, sig } }), and the cells opened to show every value.
     pages: {}, expanded: new Set(),
     // The signed-in mock user, and the sign-in form. The password is read from the field, never kept here.
     user: null, login: { email: '', error: '' },
+    // Import batch on screen, and the approver's reason for returning it (page memory).
+    batchId: null, batchReason: '', batchIssuesOnly: false,
   };
   function newWizard() { return { step: 1, sourceId: '', mode: '', file: null, upload: null, headerCheck: null, sim: {}, dry: null, ack: false, testResult: null, runId: null, showIssues: false }; }
 
@@ -159,8 +163,9 @@
     return html`<td class="${cls || ''} many ${open ? 'open' : ''}"><button class="cell-more" data-act="cell-toggle" data-arg="${id}" aria-expanded="${String(open)}" title="${open ? 'Show fewer' : list.join(', ')}">${open ? list.join(', ') : `${list.slice(0, 2).join(', ')} ... +${list.length - 2} more`}</button></td>`;
   }
 
-  // Settings pages are for administrators; anyone else asking for one lands on Home.
-  const allowedPage = (page) => (T.SETTINGS_PAGES.includes(page) && !techAllowed() ? 'home' : page);
+  // Settings pages are for administrators; anyone else asking for one lands on Home. Data Imports is for
+  // roles that can start transfers (not the Approver).
+  const allowedPage = (page) => ((T.SETTINGS_PAGES.includes(page) && !techAllowed()) || (page === 'ingest' && !E.can('run.start')) ? 'home' : page);
   function go(page, extra) {
     UI.page = allowedPage(page);
     Object.assign(UI, extra || {});
@@ -308,39 +313,47 @@
     home: ['001', 'Operator'], runs: ['002', 'Operator'], run: ['003', 'Operator'], errors: ['004', 'Platform Admin'],
     recon: ['005', 'Platform Admin'], sources: ['006', 'Platform Admin'], destinations: ['007', 'Platform Admin'], mapping: ['008', 'Platform Admin'],
     ingest: ['009', 'Operator'], quality: ['010', 'Platform Admin'], lineage: ['011', 'Platform Admin'], audit: ['012', 'Platform Admin'],
-    security: ['013', 'Platform Admin'], architecture: ['014', 'Platform Admin'], settings: ['015', 'Platform Admin'],
+    security: ['013', 'Platform Admin'], architecture: ['014', 'Platform Admin'], settings: ['015', 'Platform Admin'], batch: ['016', 'Operator, Approver'],
   };
   // Which of the four sections a page belongs to.
-  const section = (p) => (p === 'run' ? 'runs' : T.SETTINGS_PAGES.includes(p) ? 'settings' : p);
+  const section = (p) => (p === 'run' || p === 'batch' ? 'runs' : T.SETTINGS_PAGES.includes(p) ? 'settings' : p);
 
   const PROFILE_ICON = '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="4"/><path d="M4 21c0-4.4 3.6-8 8-8s8 3.6 8 8"/></svg>';
+  const LOGO = 'nsipa-logo.png';
+  // Header (logo, product, user), one bar of sections, the page, and a footer that links the same sections.
   function shell(content) {
     const nc = navCounts();
-    const nav = T.NAV.filter(([k]) => k !== 'settings' || techAllowed());
+    const nav = T.NAV.filter(([k]) => (k !== 'settings' || techAllowed()) && (k !== 'ingest' || E.can('run.start')));
     return html`<div class="strip" aria-hidden="true"></div>
-      <div class="shell">
-      <nav class="rail" aria-label="Main">
-        <div class="brand"><span class="brand-word">DataBridge</span></div>
-        <div class="nav-wrap"><div class="nav-group">${nav.map(([k, l]) => html`
-          <button class="nav-btn" data-act="nav" data-arg="${k}" ${raw(section(UI.page) === k ? 'aria-current="page"' : '')}>${l}
-          ${k === 'runs' && nc.attention ? html`<span class="nav-count" title="Needs Attention">${nc.attention}</span>` : ''}</button>`)}</div></div>
-        <div class="rail-role"><b>Signed in as</b>${UI.user.name}</div>
-      </nav>
-      <div class="main">
-        <header class="topbar">
+      <header class="appbar"><div class="appbar-in">
+        <button class="brand" data-act="nav" data-arg="home" aria-label="DataBridge home"><img class="brand-logo" src="${LOGO}" alt=""><span class="brand-word">DataBridge</span></button>
+        <div class="appbar-end">
           <div class="clock"><time>${fmtTime(S.now, false)}</time></div>
-          <div class="who"><span class="avatar" aria-hidden="true">${raw(PROFILE_ICON)}</span><span class="who-name" title="${UI.user.email}">${UI.user.name}</span>
+          <div class="who"><span class="who-name" title="${UI.user.email}">${UI.user.name}</span><span class="avatar" aria-hidden="true">${raw(PROFILE_ICON)}</span>
             <button class="btn sm" data-act="logout">Log out</button></div>
-        </header>
+        </div></div></header>
+      <div class="page">
+        <nav class="sections" aria-label="Main">${nav.map(([k, l]) => html`
+          <button class="nav-btn" data-act="nav" data-arg="${k}" ${raw(section(UI.page) === k ? 'aria-current="page"' : '')}>${l}
+          ${k === 'runs' && nc.attention ? html`<span class="nav-count" title="Needs Attention">${nc.attention}</span>` : ''}</button>`)}</nav>
         <main class="content">${content}</main>
-      </div></div>
+      </div>
+      <footer class="appfoot"><div class="appfoot-in">
+        <div class="foot-brand"><img class="foot-logo" src="${LOGO}" alt=""><span>DataBridge</span></div>
+        <nav class="foot-links" aria-label="Footer">${nav.map(([k, l]) => html`<button data-act="nav" data-arg="${k}">${l}</button>`)}</nav>
+      </div></footer>
       ${modal()}${UI.toast ? html`<div class="toast ${UI.toast.crit ? 'crit' : ''}" role="status">${UI.toast.msg}</div>` : ''}`;
   }
   // Page header: breadcrumb (parent section only), title, actions. Notes are no longer shown.
-  function head(title, note, actions, crumbs) {
+  // opt.icon and opt.sub give a section page its icon tile and one-line purpose.
+  function head(title, note, actions, crumbs, opt) {
     const trail = [T.SETTINGS_PAGES.includes(UI.page) && UI.page !== 'settings' ? html`<button data-act="nav" data-arg="settings">Settings</button>` : '', crumbs || ''].filter(Boolean);
-    return html`<div class="page-head"><div>${trail.length ? html`<div class="crumbs">${trail.map((c, i) => html`${i ? ' / ' : ''}${c}`)}</div>` : ''}<h1>${title}</h1></div>${actions ? html`<div class="btns">${actions}</div>` : ''}</div>`;
+    const o = opt || {};
+    return html`<div class="page-head ${o.icon ? 'has-icon' : ''}">${o.icon ? html`<span class="head-ico" aria-hidden="true">${raw(o.icon)}</span>` : ''}<div class="head-text">${trail.length ? html`<div class="crumbs">${trail.map((c, i) => html`${i ? ' / ' : ''}${c}`)}</div>` : o.icon ? html`<div class="eyebrow">DataBridge</div>` : ''}<h1>${title}</h1>${o.sub ? html`<p>${o.sub}</p>` : ''}</div>${actions ? html`<div class="btns">${actions}</div>` : ''}</div>`;
   }
+  const ICON_IMPORT = '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5M9 13h6M9 17h6"/></svg>';
+  const ICON_HISTORY = '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5M12 7v5l3 2"/></svg>';
+  const IMPORTS_SUB = 'Validate beneficiary files, review batches and track receipt by the NSIPA Registry.';
 
   // ---------------------------------------------------------------------------
   // Overview
@@ -366,8 +379,10 @@
   function pageHome() {
     const rc = E.metrics({ range: 'all' }).reconciliation;
     const at = attentionTotals();
+    const waiting = batchesIn('AWAITING_APPROVAL').length;
     return html`
-      ${head('Home', null, html`<button class="btn primary lg" data-act="nav" data-arg="ingest" ${dis('run.start')}>Add Records</button>`)}
+      ${head('Home', null, E.can('run.start') || !E.can('batch.approve') ? html`<button class="btn primary lg" data-act="nav" data-arg="ingest" ${dis('run.start')}>Data Imports</button>` : '')}
+      ${E.can('batch.approve') && waiting ? html`<div class="callout info alert-row" role="status"><b>${num(waiting)} ${waiting === 1 ? 'batch is' : 'batches are'} awaiting approval.</b><button class="btn" data-act="approval-all">Review</button></div>` : ''}
       ${at.total ? html`<div class="callout warn alert-row" role="status"><b>${attentionSentence(at)}</b><button class="btn" data-act="attention-all">View</button></div>` : html`<div class="callout ok" role="status">Nothing needs attention.</div>`}
       <div class="kpis kpis-3">
         ${kpi('Records received', num(rc.received), '', '', 'nav', 'runs')}
@@ -471,32 +486,130 @@
   const runState = (run) => (UI.animating.has(run.id) ? 'RUNNING' : E.runStatus(run));
   const simplePill = (st) => { const x = T.simpleStatus(st); return html`<span class="pill ${x.tone}">${x.label}</span>`; };
 
-  function runsTable(runs, key, sig) {
-    return table({ key, sig, items: runs, empty: 'No transfers.', cols: [['Date', 150], ['Source', ''], ['Records', 110, 'num'], ['Status', 180], ['', 150, 'num']],
-      row: (run) => html`<tr><td>${fmtTime(run.createdAt, false)}</td><td>${run.sourceName}</td><td class="num">${num(run.records.length)}</td><td>${simplePill(runState(run))}</td>
-        <td class="num"><button class="btn sm" data-act="run" data-arg="${run.id}">View Details</button></td></tr>` });
+
+  // ---------------------------------------------------------------------------
+  // Import batches: sent for approval, approved or returned, then transferred as a normal run
+  // ---------------------------------------------------------------------------
+  const batchesIn = (...st) => S.approvals.filter((b) => st.includes(b.status));
+  const batchLabel = (b) => (b.status === 'TRANSFERRED' ? (b.result ? T.simpleStatus(b.result.status) : { label: 'Processing', tone: 'info run' }) : { label: T.BATCH_STATUS[b.status][0], tone: T.BATCH_STATUS[b.status][1] });
+  const batchPill = (b) => { const x = batchLabel(b); return html`<span class="pill ${x.tone}">${x.label}</span>`; };
+  const fileName = (f) => f.safeName || f.name;
+  const batchName = (b) => (b.file ? fileName(b.file) : b.sourceName);
+  // Transfer history: batches not yet transferred, and every transfer (a transferred batch shows as its transfer).
+  const historyItems = () => newest(S.approvals.filter((b) => b.status !== 'TRANSFERRED' || !E.getRun(b.runId)).map((b) => ({ b, at: b.submittedAt })).concat(S.runs.map((run) => ({ run, at: run.createdAt }))), (x) => x.at);
+  const itemStatus = (x) => (x.b ? batchLabel(x.b).label : T.simpleStatus(runState(x.run)).label);
+  const FILE_ICON = '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5M9 13h6M9 17h6"/></svg>';
+  function historyList(items, key, sig) {
+    if (!items.length) return empty('No batches.');
+    return html`<div class="batch-list">${pagedList(key, items, (x) => {
+      const { b, run } = x;
+      const name = b ? batchName(b) : run.file ? fileName(run.file) : run.sourceName;
+      const ref = b ? b.id : `${run.id}${run.batchId ? ` · batch ${run.batchId}` : ''}`;
+      return html`<button class="batch" data-act="${b ? 'batch' : 'run'}" data-arg="${b ? b.id : run.id}">
+        <span class="batch-ico" aria-hidden="true">${raw(FILE_ICON)}</span>
+        <span class="batch-main"><b>${name}</b><span class="small muted">${b ? b.sourceName : run.sourceName} · ${num(b ? b.counts.received : run.records.length)} rows · ${fmtTime(x.at, false)}</span><span class="small muted">Reference ${ref}</span></span>
+        ${b ? batchPill(b) : simplePill(runState(run))}<span class="batch-go" aria-hidden="true">→</span></button>`;
+    }, sig)}</div>`;
   }
 
-  // Transfers: the list, or what needs attention across all transfers.
+  // Transfer history: every batch, those awaiting approval, what needs attention, and what was sent.
   function pageRuns() {
     const at = attentionTotals();
-    const all = newest(S.runs, (r) => r.createdAt);
-    const runs = UI.tstatus ? all.filter((r) => T.simpleStatus(runState(r)).label === UI.tstatus) : all;
-    const views = [['list', 'All Transfers'], ['attention', `Needs Attention (${num(at.total)})`]].concat(E.can('nsr.preview') ? [['nsr', 'Sent to NSIPA Registry']] : []);
+    const items = historyItems();
+    const waiting = batchesIn('AWAITING_APPROVAL'), returned = batchesIn('RETURNED');
+    const list = UI.tstatus ? items.filter((x) => itemStatus(x) === UI.tstatus) : items;
+    const views = [['list', 'All batches', items.length], ['approval', 'Awaiting approval', waiting.length], ['attention', 'Needs attention', at.total + returned.length]].concat(E.can('nsr.preview') ? [['nsr', 'Sent to NSIPA Registry', null]] : []);
     if (UI.tview === 'nsr' && !E.can('nsr.preview')) UI.tview = 'list';
-    const body = UI.tview === 'attention' ? attentionView() : UI.tview === 'nsr' ? nsrView() : html`
-      <div class="filters"><label class="field">Status<select data-change="bind" data-key="tstatus"><option value="">All</option>${T.SIMPLE_STATUSES.map((l) => html`<option value="${l}" ${raw(UI.tstatus === l ? 'selected' : '')}>${l}</option>`)}</select></label></div>
-      <section class="panel"><div class="body flush">${runsTable(runs, 'runs', UI.tstatus)}</div></section>`;
-    return html`${head('Transfers', null, html`<button class="btn primary" data-act="nav" data-arg="ingest" ${dis('run.start')}>Add Records</button>`)}
-      <div class="tabs big" role="tablist">${views.map(([k, l]) => html`<button role="tab" aria-selected="${UI.tview === k}" data-act="tview" data-arg="${k}">${l}</button>`)}</div>
+    const asItems = (bs, at2) => newest(bs.map((b) => ({ b, at: b[at2] })), (x) => x.at);
+    let body;
+    if (UI.tview === 'attention') body = html`${returned.length ? html`<section class="panel"><header><h3>Returned for correction</h3></header><div class="body">${historyList(asItems(returned, 'decidedAt'), 'returned')}</div></section>` : ''}${attentionView(returned.length)}`;
+    else if (UI.tview === 'approval') body = html`<section class="panel"><div class="body">${historyList(asItems(waiting, 'submittedAt'), 'approval')}</div></section>`;
+    else if (UI.tview === 'nsr') body = nsrView();
+    else body = html`<div class="filters"><label class="field">Status<select data-change="bind" data-key="tstatus"><option value="">All</option>${T.BATCH_STATUSES.concat(T.SIMPLE_STATUSES).map((l) => html`<option value="${l}" ${raw(UI.tstatus === l ? 'selected' : '')}>${l}</option>`)}</select></label></div>
+      <section class="panel"><div class="body">${historyList(list, 'runs', UI.tstatus)}</div></section>`;
+    return html`${head('Transfer history', null, E.can('run.start') || !E.can('batch.approve') ? html`<button class="btn primary" data-act="nav" data-arg="ingest" ${dis('run.start')}>Data Imports</button>` : '', null, { icon: ICON_HISTORY, sub: 'Follow submissions from upload through NSIPA Registry ingestion.' })}
+      <div class="chips" role="tablist">${views.map(([k, l, n]) => html`<button role="tab" aria-selected="${UI.tview === k}" data-act="tview" data-arg="${k}">${l}${n === null ? '' : html` <span class="count">${num(n)}</span>`}</button>`)}</div>
       ${body}`;
   }
 
-  function attentionView() {
+  // One import batch: its checks, the approver's decision, then the transfer.
+  function pageBatch() {
+    const b = E.getBatch(UI.batchId);
+    if (!b) return html`<div class="empty">Batch not found.</div>`;
+    const c = b.counts;
+    const run = b.runId ? E.getRun(b.runId) : null;
+    let next = '';
+    if (b.status === 'AWAITING_APPROVAL' && E.can('batch.approve')) {
+      next = b.submittedBy === S.user ? html`<div class="callout warn" role="status"><b>You sent this batch.</b><div>Another person must approve it.</div></div>`
+        : html`<section class="panel"><header><h3>Review decision</h3></header><div class="body stack">
+          <label class="field">Reason for returning this batch<textarea id="batch-reason" rows="3" maxlength="500" data-live data-bind="batchReason">${UI.batchReason}</textarea></label>
+          <div class="btns"><button class="btn primary" data-act="batch-approve" data-arg="${b.id}">Approve batch</button><button class="btn" data-act="batch-return" data-arg="${b.id}" ${raw(UI.batchReason.trim() ? '' : 'disabled title="Enter the reason first."')}>Return for correction</button></div></div></section>`;
+    } else if (b.status === 'AWAITING_APPROVAL') next = html`<div class="callout info" role="status"><b>Sent for approval.</b><div>Nothing is transferred until an approver approves this batch.</div></div>`;
+    else if (b.status === 'APPROVED') next = html`<div class="callout ok" role="status"><b>Approved by ${b.decidedBy}, ${fmtTime(b.decidedAt, false)}.</b><div>${E.can('run.start') ? 'Ready to transfer.' : 'The operator can now transfer it.'}</div></div>
+      ${E.can('run.start') ? html`${autoSendFields()}<div><button class="btn primary lg" data-act="batch-transfer" data-arg="${b.id}" ${dis('run.start')} ${raw(b.dry ? '' : 'disabled title="Loading the approved rows…"')}>Transfer to NSIPA Registry</button></div>` : ''}`;
+    else if (b.status === 'RETURNED') next = html`<div class="callout warn" role="status"><b>Returned for correction by ${b.decidedBy}, ${fmtTime(b.decidedAt, false)}.</b><div>${b.reason}</div><div class="small">Correct the file and import it again. This batch will not be transferred.</div></div>`;
+    else if (run) next = html`${resultBox(simpleResult(run))}<div><button class="btn" data-act="run" data-arg="${run.id}">View Details</button></div>`;
+    else if (b.status === 'TRANSFERRED') next = html`<div class="callout ${b.result && T.simpleStatus(b.result.status).tone === 'good' ? 'ok' : 'info'} result" role="status"><b>${b.result ? b.result.label : 'Transferred'}</b><div>Transferred by ${b.transferredBy || '—'}, ${fmtTime(b.transferredAt, false)}.${b.result ? ` ${num(b.result.written)} of ${num(b.result.received)} records written.` : ''}</div></div>`;
+    const hist = b.history || newest(S.audit.filter((a) => a.target === b.id), (a) => a.at);
+    const tile = (v, l, tone) => html`<div class="tile" data-tone="${tone || ''}"><b>${num(v)}</b><span>${l}</span></div>`;
+    return html`${head('Data Imports', null, null, null, { icon: ICON_IMPORT, sub: IMPORTS_SUB })}
+      <section class="panel batch-card"><div class="body stack">
+        <div class="batch-top"><button class="btn sm" data-act="nav" data-arg="runs">← Back to imports</button>${batchPill(b)}</div>
+        <div><h2 class="batch-title">${batchName(b)}</h2>
+          <p class="small muted" style="margin:4px 0 0">${b.sourceName} · Mapping version ${b.mappingVersion} · Sent by ${b.submittedBy}, ${fmtTime(b.submittedAt, false)} · Reference ${b.id}</p></div>
+        <div class="tiles">${tile(c.received, 'Rows uploaded')}${tile(c.passed, 'Passed import checks', 'good')}${tile(c.issues, 'Rows with issues', c.issues ? 'warn' : '')}${tile(c.excluded, 'Excluded')}</div>
+        <div><button class="btn sm" data-act="batch-report" data-arg="${b.id}" ${dis('report.download')}>Download audit report</button></div>
+      </div></section>
+      ${next}
+      ${b.dry ? reconcileRecords(b) : html`<section class="panel"><div class="body"><div class="empty">Loading rows…</div></div></section>`}
+      <section class="panel"><header><h3>History</h3></header>${table({ key: `batch-hist:${b.id}`, items: hist, cols: [['Time', 160], ['By', 220], ['Role', 150], ['Action', 180], ['Note', '']],
+        row: (a) => html`<tr><td class="small">${fmtTime(a.at)}</td><td class="small">${a.actor}</td><td class="small">${roleName(a.role)}</td><td>${T.auditAction(a.action)}</td><td class="small">${T.scrub(a.detail)}</td></tr>` })}</section>`;
+  }
+  // The reviewer opens each row to see the source values and the NSIPA Registry fields they map to.
+  // Restricted fields stay hidden and high-sensitivity identifiers show their last 4 characters.
+  const reviewVal = (target, v) => {
+    if (v === null || v === undefined || v === '') return '—';
+    const f = FIELD[target];
+    if (f && f.sensitivePersonal) return '■ restricted';
+    if (f && /^High/.test(f.sensitivity)) return '•••• ' + String(v).slice(-4);
+    return Array.isArray(v) ? v.join(', ') : String(v);
+  };
+  const ROW_STATE = { ACCEPTED: ['Passed', 'good'], INVALID: ['Has issues', 'warn'] };
+  function reconcileRecords(b) {
+    const all = b.dry.records.map((r, i) => ({ r, n: i + 1, st: ROW_STATE[E.classify(r)] || ['Excluded', ''] }));
+    const rows = UI.batchIssuesOnly ? all.filter((x) => x.st[0] !== 'Passed') : all;
+    const map = b.dry.mappingRows.filter((m) => m.target);
+    const row = ({ r, n, st }) => {
+      const key = `batch-row:${r.id}`;
+      const vals = map.map((m) => ({ m, src: m.sources.map((s) => r.raw && r.raw[s]).filter((v) => v !== undefined && v !== ''), out: r.canonical ? r.canonical[m.target] : undefined })).filter((x) => x.src.length || (x.out !== undefined && x.out !== ''));
+      const why = st[0] === 'Passed' ? '' : recordIssue(r);
+      return html`<details class="rec-row" data-key="${key}" ${raw(isOpen(key) ? 'open' : '')}><summary><span class="rec-n">Row ${n}</span><span class="small muted rec-ref">${r.sourceRecordId}</span><span class="pill ${st[1]}">${st[0]}</span></summary>
+        <div class="rec-body">${why ? html`<div class="callout ${st[1] || ''} small">${why}</div>` : ''}
+          ${vals.length ? html`<div class="tbl-wrap"><table class="t rec-t"><thead><tr><th>Source column</th><th>Source value</th><th>NSIPA Registry field</th><th>Mapped value</th></tr></thead>
+            <tbody>${vals.map((x) => html`<tr><td class="small mono">${x.m.sources.join(' + ')}</td><td>${x.src.map((v) => reviewVal(x.m.target, v)).join(' + ') || '—'}</td><td class="small">${fieldLabel(x.m.target)}</td><td>${reviewVal(x.m.target, x.out)}</td></tr>`)}</tbody></table></div>` : empty('No values in this row.')}</div></details>`;
+    };
+    return html`<section class="panel"><header><div><h3>Reconcile records</h3><div class="sub">Open a row to see its source values and the fields mapped to the NSIPA Registry.</div></div>
+        <label class="row small"><input type="checkbox" id="batch-issues-only" data-bind="batchIssuesOnly" data-type="check" ${raw(UI.batchIssuesOnly ? 'checked' : '')}> Issues and exclusions only</label></header>
+      <div class="body"><div class="rec-list">${rows.length ? pagedList(`batch-rows:${b.id}`, rows, row, UI.batchIssuesOnly) : empty('No issues or exclusions.')}</div></div></section>`;
+  }
+  // Batch facts, its history and the rows left out, for the audit file.
+  function batchReport(b) {
+    const left = (b.dry ? b.dry.records : []).filter((r) => E.classify(r) !== 'ACCEPTED');
+    const hist = S.audit.filter((a) => a.target === b.id);
+    const rows = [['item', 'value', 'by', 'role', 'note'],
+      ['batch', b.id], ['source', b.sourceName], ['file', batchName(b)], ['checksum_sha256', (b.file && b.file.checksum) || ''], ['mapping_version', b.mappingVersion], ['validation_run', b.dryRunRef],
+      ['rows_uploaded', b.counts.received], ['passed_import_checks', b.counts.passed], ['rows_with_issues', b.counts.issues], ['excluded', b.counts.excluded],
+      ['status', b.status === 'TRANSFERRED' ? 'Transferred' : T.BATCH_STATUS[b.status][0]], ['transfer', b.runId || '']]
+      .concat(hist.map((a) => [T.auditAction(a.action), new Date(a.at).toISOString(), a.actor, roleName(a.role), a.detail]))
+      .concat(left.map((r) => ['not_transferred', r.sourceRecordId, '', '', recordIssue(r)]));
+    return { name: `batch_${b.id}_audit.csv`, text: DB.toCsv(rows) };
+  }
+
+  function attentionView(others) {
     const gs = attentionGroups();
     const act = gs.filter((g) => g.needsUser), auto = gs.filter((g) => !g.needsUser);
     const retryable = S.runs.flatMap((r) => r.records).filter((r) => ['AWAITING_RETRY', 'UNKNOWN'].includes(r.primary.status) || (r.primary.status === 'DEAD_LETTER' && !(r.fault && r.fault.kind === 'permanent')));
-    return html`${act.length ? html`<section class="panel">${retryable.length > 1 ? html`<header><span class="sub">${num(act.length)} issue(s)</span><button class="btn" data-act="retry-all" ${dis('run.retry')}>Retry All (${num(retryable.length)})</button></header>` : ''}<div class="body flush">${groupRows(act, 'attn-open')}</div></section>` : html`<div class="callout ok">Nothing needs attention.</div>`}
+    return html`${act.length ? html`<section class="panel">${retryable.length > 1 ? html`<header><span class="sub">${num(act.length)} issue(s)</span><button class="btn" data-act="retry-all" ${dis('run.retry')}>Retry All (${num(retryable.length)})</button></header>` : ''}<div class="body flush">${groupRows(act, 'attn-open')}</div></section>` : others ? '' : html`<div class="callout ok">Nothing needs attention.</div>`}
       ${auto.length ? moreDetails(`Handled automatically (${auto.length})`, groupRows(auto, 'attn-auto')) : ''}
       ${techAllowed() ? html`<div class="btns"><button class="btn sm ghost" data-act="nav" data-arg="errors">Exception Log</button><button class="btn sm ghost" data-act="nav" data-arg="recon">Reconciliation</button></div>` : ''}`;
   }
@@ -715,7 +828,7 @@
     const canRetry = rc.awaitingRetry + rc.primaryFailed + rc.unknown;
     const canCheck = rc.unknown;
     const actions = html`${canCheck ? html`<button class="btn primary" data-act="reconcile" data-arg="${run.id}" ${dis('run.reconcile')}>Reconcile</button>` : ''}${canRetry ? html`<button class="btn ${canCheck ? '' : 'primary'}" data-act="retry-run" data-arg="${run.id}" ${dis('run.retry')}>Retry</button>` : ''}`;
-    return html`${head(run.sourceName, null, actions, html`<button data-act="nav" data-arg="runs">Transfers</button>`)}
+    return html`${head(run.sourceName, null, actions, html`<button data-act="nav" data-arg="runs">Transfer history</button>${run.batchId ? html` / <button data-act="batch" data-arg="${run.batchId}">Batch ${run.batchId}</button>` : ''}`)}
       ${resultBox(simpleResult(run, open))}
       <p class="small muted" style="margin:0">${fmtTime(run.createdAt, false)} · ${T.modeLabel(run.mode)}${run.file ? ` · ${run.file.safeName || run.file.name}` : ''} · ${num(run.records.length)} records</p>
       ${attn.length ? html`<section class="panel"><header><h3>Needs Attention (${num(attn.length)})</h3></header>${simpleRecords(attn, open, `run-attn:${run.id}`)}</section>` : ''}
@@ -981,7 +1094,7 @@
   // ---------------------------------------------------------------------------
   const SIM_FIELDS = [
     ['authFail', 'Authentication failure', 'bool', 'API'], ['rateLimit', 'Rate limit on page 2', 'bool', 'API'], ['pageTimeout', 'Timeout on page 3', 'bool', 'API'], ['schemaDrift', 'Source schema change', 'bool', 'API'],
-    ['missing', 'Missing required fields', 'num'], ['invalid', 'Invalid formats', 'num'], ['crossSource', 'Cross-source duplicates', 'num', 'API'],
+    ['missing', 'Missing required fields', 'num'], ['invalid', 'Invalid formats', 'num'],
     ['transient', 'Temporary write failures', 'num'], ['permanent', 'Write rejections', 'num'], ['unknown', 'Unknown write outcomes', 'num'], ['exhaust', 'Writes failing every attempt', 'num'],
   ];
   const UPLOAD_CHECKS = [[/^File name/, 'File name'], [/^Extension/, 'File type (.csv, .xlsx)'], [/^Size/, 'Size ≤ 5 MB'], [/^File signature/, 'Content matches type'], [/^MIME/, 'MIME type'], [/^Macros/, 'Formulas not executed']];
@@ -1006,7 +1119,7 @@
         <button data-act="wiz-mode" data-arg="API" aria-pressed="${w.mode === 'API'}"><b>Receive from Source</b><span>New records</span></button></div>` : ''}
       ${w.mode === 'IMPORT' ? uploadStep(s) : w.mode === 'API' ? html`<p style="margin:0">New records since ${fmtTime(s.watermark, false)}.</p><div><button class="btn primary lg" data-act="wiz-receive" ${dis('run.start')}>Receive Records</button></div>` : ''}`;
     else body = reviewStep();
-    return html`${head('Add Records')}
+    return html`${head('Data Imports', null, null, null, { icon: ICON_IMPORT, sub: IMPORTS_SUB })}
       <section class="panel"><header><ol class="steps big" aria-label="Steps">${WIZ_STEPS.map((l, i) => { const n = i + 1; const ok = done || n < w.step; return html`<li class="step-chip ${ok ? 'done' : ''}" ${raw(!done && n === w.step ? 'aria-current="step"' : '')}><b>${ok ? '✓' : n}</b>${l}</li>`; })}</ol></header>
         <div class="body stack">${body}
         ${!done && w.step > 1 ? html`<div class="wiz-foot"><button class="btn" data-act="wiz-step" data-arg="${w.step - 1}">Back</button></div>` : ''}</div></section>
@@ -1030,9 +1143,8 @@
       <div class="callout ${issues.length ? 'warn' : 'ok'} result" role="status"><b>${num(rc.received)} records checked. ${num(rc.accepted)} valid.${issues.length ? ` ${num(issues.length)} need correction.` : ''}</b></div>
       ${issues.length ? html`<div class="btns"><button class="btn" data-act="wiz-issues" aria-expanded="${w.showIssues}">${w.showIssues ? 'Hide Issues' : 'View Issues'}</button>${w.showIssues ? html`<button class="btn sm ghost" data-act="wiz-report" ${dis('report.download')}>Download Report</button>` : ''}</div>
         ${w.showIssues ? table({ key: `wiz-issues:${d.dryRunId}`, items: issues, cols: [['Record', 190], ['Person', 220], ['Issue', '']], row: (r) => html`<tr><td class="small">${r.sourceRecordId}</td><td>${person(r)}</td><td class="small">${recordIssue(r)}</td></tr>` }) : ''}
-        ${rc.accepted ? html`<label class="row confirm"><input type="checkbox" id="wiz-ack" data-bind="wiz.ack" data-type="check" ${raw(w.ack ? 'checked' : '')}> Submit the ${num(rc.accepted)} valid records. ${num(issues.length)} will not be transferred.</label>` : ''}` : ''}
-      ${rc.accepted ? autoSendFields() : ''}
-      ${rc.accepted ? html`<div><button class="btn primary lg" data-act="wiz-start" ${dis('run.start')} ${raw(!issues.length || w.ack ? '' : 'disabled title="Tick the box above first."')}>Submit ${num(rc.accepted)} Records</button></div>` : html`<div class="callout crit">No valid records. Correct the file and try again.</div>`}
+        ${rc.accepted ? html`<label class="row confirm"><input type="checkbox" id="wiz-ack" data-bind="wiz.ack" data-type="check" ${raw(w.ack ? 'checked' : '')}> Send the ${num(rc.accepted)} valid records for approval. ${num(issues.length)} will not be transferred.</label>` : ''}` : ''}
+      ${rc.accepted ? html`<div class="small muted">An approver checks the batch before anything is transferred.</div><div><button class="btn primary lg" data-act="wiz-start" ${dis('run.start')} ${raw(!issues.length || w.ack ? '' : 'disabled title="Tick the box above first."')}>Send ${num(rc.accepted)} Records for Approval</button></div>` : html`<div class="callout crit">No valid records. Correct the file and try again.</div>`}
       ${w.file && w.file.preview ? moreDetails('File Preview', table({ key: `wiz-preview:${d.dryRunId}`, items: w.file.preview, cols: w.file.headers.map((h) => [h, 150]),
         row: (r) => html`<tr>${w.file.headers.map((_, i) => { const v = r[i] === undefined ? '' : String(r[i]); return html`<td class="small ${/^[=+\-@]/.test(v) && !/^[+-]?\d/.test(v) ? 'formula' : ''}">${maskPreview(w.file.headers[i], v)}</td>`; })}</tr>` })) : ''}
       ${techDetails(html`<dl class="kv small"><dt>Validation run</dt><dd class="mono">${d.dryRunId}</dd><dt>Mapping</dt><dd>v${d.mappingVersion}</dd>${w.file && w.file.checksum ? html`<dt>Checksum</dt><dd class="mono">sha256 ${w.file.checksum.slice(0, 24)}…</dd>` : ''}</dl>${stageTech(`wiz-stages:${d.dryRunId}`, d.stages)}`)}`;
@@ -1496,6 +1608,21 @@
   }
   const checkSummary = (r) => `Reconciled: ${num(r.confirmed)} confirmed · ${num(r.requeued)} resent.`;
 
+  // Approve or return: the server decides (maker-checker, state) and records it; then the batch is reloaded.
+  function decideNow(id, decision, msg) {
+    if (!SRV.on) { E.decideBatch(id, decision, decision === 'RETURN' ? UI.batchReason : undefined); UI.batchReason = ''; toast(msg); return; }
+    srv('POST', `/batches/${id}/decision`, { decision, reason: decision === 'RETURN' ? UI.batchReason : '' }, decision === 'APPROVE' ? 'Approving…' : 'Returning…')
+      .then(() => loadBatch(id)).then(() => { UI.batchReason = ''; toast(msg); render(); }).catch(notSaved);
+  }
+  // The outcome of a transfer, saved on its batch so it shows after a refresh.
+  function saveResult(b, run) {
+    if (!SRV.on) return;
+    const rc = E.reconcileSummary([run]);
+    const st = E.runStatus(run);
+    const result = { status: st, label: T.simpleStatus(st).label, received: rc.received, written: rc.primaryWritten, exceptions: rc.rejectedBeforeDelivery + rc.heldForReview + rc.primaryFailed, pending: rc.awaitingRetry + rc.inFlight + rc.unknown };
+    srv('POST', `/batches/${b.id}/result`, { transfer_ref: run.id, result }, null).then((m) => { fromServer(m, b); render(); }).catch(() => {});
+  }
+
   const ACTIONS = {
     nav: (p) => { if (p === 'ingest' && UI.page !== 'ingest') UI.wiz = UI.wiz.step > 1 && !UI.wiz.runId ? UI.wiz : newWizard(); go(p, p === 'lineage' ? { recordId: null } : null); },
     tview: (v) => { UI.tview = v; UI.errOpen = null; },
@@ -1620,16 +1747,45 @@
       d.records.filter((r) => E.classify(r) !== 'ACCEPTED').forEach((r, i) => { const iss = r.validation.issues.find((x) => x.severity === 'ERROR'); rows.push([i + 1, r.sourceRecordId, recordIssue(r), iss ? iss.code : r.dedup.status]); });
       offerFile('validation_issues.csv', DB.toCsv(rows), 'Excluded records with reasons. Formula cells neutralised.');
     },
+    // Submitting sends the validated batch for approval; nothing is written until it is approved.
     'wiz-start': () => {
       const w = UI.wiz;
-      const res = E.startRun(w.sourceId, { mode: w.mode, sim: { ...w.sim }, file: w.file ? engineFile(w.file) : null, approvedBy: S.user, dryRunRef: w.dry ? w.dry.dryRunId : null });
-      if (res.blocked) { toast(`Blocked: ${srcName(w.sourceId)} is disabled.`, true); return; }
-      w.runId = res.id;
-      UI.unsaved.push(res.id);
-      animate(res, autoSend);
+      const opts = { mode: w.mode, sim: { ...w.sim }, file: w.file ? { ...engineFile(w.file), headers: w.file.headers } : null, dry: w.dry };
+      const done = (b) => { UI.wiz = newWizard(); go('batch', { batchId: b.id, batchReason: '', batchIssuesOnly: false }); toast('Sent for approval. Nothing is transferred until it is approved.'); };
+      if (!SRV.on) { done(E.submitBatch(w.sourceId, opts)); return; }
+      // Staged on the server: every row as read and as mapped, with its check result.
+      const f = w.file;
+      srv('POST', '/batches', {
+        source_id: w.sourceId, mode: w.mode, mapping_version: w.dry.mappingVersion, validation_ref: w.dry.dryRunId, sim: w.sim,
+        file_meta: f ? { name: f.name, safeName: f.safeName || f.name, size: f.size, mime: f.mime, headBytes: f.headBytes, checksum: f.checksum, headers: f.headers } : null,
+        rows: w.dry.records.map((r) => ({ source_ref: r.sourceRecordId, status: E.classify(r), raw: r.raw, mapped: r.canonical, issues: r.validation.issues.concat(r.transform.issues || []).map((i) => ({ code: i.code, field: i.field, severity: i.severity, message: i.message })) })),
+      }, 'Sending for approval…').then((m) => { const b = fromServer(m, E.submitBatch(w.sourceId, { ...opts, id: m.id })); b.history = null; done(b); render(); }).catch(notSaved);
+    },
+    'approval-all': () => go('runs', { tview: 'approval' }),
+    batch: (id) => { go('batch', { batchId: id, batchReason: '', batchIssuesOnly: false }); if (SRV.on) loadBatch(id).then(render).catch(notSaved); },
+    'batch-approve': (id) => decideNow(id, 'APPROVE', 'Batch approved. The operator can now transfer it.'),
+    'batch-return': (id) => decideNow(id, 'RETURN', 'Batch returned to the operator.'),
+    'batch-report': (id) => { const r = batchReport(E.getBatch(id)); offerFile(r.name, r.text, 'Audit trail of this batch. Formula cells neutralised.'); },
+    // An approved batch runs as a normal transfer, shown on Data Imports with its progress and result.
+    'batch-transfer': (id) => {
+      const b = E.getBatch(id);
+      const start = () => {
+        const res = E.transferBatch(id);
+        if (res.blocked) { toast(`Blocked: ${srcName(b.sourceId)} is disabled.`, true); return; }
+        UI.wiz = { ...newWizard(), step: 3, sourceId: b.sourceId, mode: b.mode, runId: res.id };
+        UI.unsaved.push(res.id);
+        go('ingest');
+        animate(res, (run) => { saveResult(b, run); autoSend(run); });
+      };
+      if (!SRV.on) { start(); return; }
+      // The approved rows must be here before the server marks the batch as transferred. The server then
+      // checks it is still approved and the mapping unchanged, and records who started it.
+      (b.dry ? Promise.resolve(b) : loadBatch(id))
+        .then(() => srv('POST', `/batches/${id}/transfer`, {}, 'Starting the transfer…'))
+        .then((m) => { fromServer({ ...m, status: 'APPROVED' }, b); start(); render(); }).catch(notSaved);
     },
     scenario: (id) => startScenario(id),
-    login: () => signIn(),
+    login: () => { signIn(); },
     logout: () => signOut(),
     'modal-close': () => { UI.modal = null; UI.payloadView = null; },
     scrim: (_, el, ev) => { if (ev.target === el) { UI.modal = null; UI.payloadView = null; } },
@@ -1715,7 +1871,7 @@
   // ---------------------------------------------------------------------------
   // Render
   // ---------------------------------------------------------------------------
-  const PAGE_FN = { home: pageHome, settings: pageSettings, runs: pageRuns, run: pageRun, errors: pageErrors, recon: pageRecon, sources: pageSources, destinations: pageDestinations, ingest: pageIngest, mapping: pageMapping, quality: pageQuality, lineage: pageLineage, audit: pageAudit, security: pageSecurity, architecture: pageArchitecture };
+  const PAGE_FN = { home: pageHome, settings: pageSettings, runs: pageRuns, run: pageRun, batch: pageBatch, errors: pageErrors, recon: pageRecon, sources: pageSources, destinations: pageDestinations, ingest: pageIngest, mapping: pageMapping, quality: pageQuality, lineage: pageLineage, audit: pageAudit, security: pageSecurity, architecture: pageArchitecture };
   // ---------------------------------------------------------------------------
   // Sign in
   // ---------------------------------------------------------------------------
@@ -1728,6 +1884,7 @@
         <p>Bring records in from every source, check them, and send them on to the NSIPA Registry, all in one place.</p>
       </div></section>
       <section class="login-panel"><form class="login-card" data-form="login" novalidate>
+        <img class="login-logo" src="${LOGO}" alt="NSIPA">
         <h2>Sign in</h2>
         <p class="small muted" style="margin:0">Use your DataBridge account.</p>
         ${l.error ? html`<div class="callout crit" role="alert">${l.error}</div>` : ''}
@@ -1736,6 +1893,109 @@
         <button class="btn primary lg" type="submit" data-act="login">Sign in</button>
       </form></section></div>`;
   }
+  // ---------------------------------------------------------------------------
+  // Server (PostgreSQL). With a database behind the API, sign-in, configuration, import batches and the
+  // audit log are stored on the server, so a refresh or another person sees the same data. Without one
+  // (the file opened directly, or tests) the console runs in this browser only, as before.
+  // ---------------------------------------------------------------------------
+  const TOKEN_KEY = 'databridge.token';
+  const SRV = { on: false, token: null, available: typeof fetch === 'function' ? undefined : false };
+  const probe = SRV.available === false ? Promise.resolve(false)
+    : fetch('/api/v1/health').then((r) => r.json()).then((h) => h && h.database === 'postgresql').catch(() => false).then((ok) => { SRV.available = ok; return ok; });
+  // Loader: shown when a request takes longer than a moment, so the screen never looks stuck.
+  let busyN = 0, busyT = null;
+  function busy(on, label) {
+    busyN = Math.max(0, busyN + (on ? 1 : -1));
+    const el = document.getElementById('loader');
+    if (!el) return;
+    clearTimeout(busyT);
+    if (busyN) busyT = setTimeout(() => { el.querySelector('span').textContent = label || 'Loading…'; el.hidden = false; }, 150);
+    else el.hidden = true;
+  }
+  // label: shows the loader with that text; null runs quietly (audit entries, results).
+  async function srv(method, path, body, label) {
+    if (label !== null) busy(true, label);
+    try {
+      const headers = {};
+      if (SRV.token) headers.Authorization = `Bearer ${SRV.token}`;
+      if (body !== undefined) headers['Content-Type'] = 'application/json';
+      let res, data = null;
+      try { res = await fetch('/api/v1/console' + path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) }); } catch (e) { throw Object.assign(new Error('The server cannot be reached. Check your connection and try again.'), { code: 'NETWORK' }); }
+      try { data = await res.json(); } catch (_) { /* empty body */ }
+      if (res.status === 401 && path !== '/login') { expireSession(); throw Object.assign(new Error('Your session ended. Sign in again.'), { code: 'SESSION' }); }
+      if (!res.ok) throw Object.assign(new Error((data && data.error && data.error.message) || `Request failed (${res.status}).`), { code: data && data.error && data.error.code, status: res.status });
+      return data;
+    } finally { if (label !== null) busy(false); }
+  }
+  const SEED_AUDIT = S.audit.length; // entries from the demo history; server entries replace what follows
+  const fromServer = (m, prev) => Object.assign(prev || {}, {
+    id: m.id, sourceId: m.source_id, sourceName: m.source_name, mode: m.mode, file: m.file_meta || (prev && prev.file) || null, sim: m.sim || {},
+    dryRunRef: m.validation_ref, mappingVersion: m.mapping_version, counts: m.counts, status: m.status,
+    submittedBy: m.submitted_by, submittedAt: Date.parse(m.submitted_at), decidedBy: m.decided_by, decidedAt: m.decided_at ? Date.parse(m.decided_at) : null, reason: m.decision_reason || '',
+    runId: m.transfer_ref || (prev && prev.runId) || null, transferredBy: m.transferred_by, transferredAt: m.transferred_at ? Date.parse(m.transferred_at) : null, result: m.transfer_result || null,
+    dry: (prev && prev.dry) || null, history: (prev && prev.history) || null,
+  });
+  function applyConfig(c) {
+    S.sources.splice(0, S.sources.length, ...c.sources);
+    for (const [id, m] of Object.entries(c.mappings)) S.mappings[id] = { sourceId: id, version: m.version, transformVersion: m.transformVersion, publishedAt: m.publishedAt, publishedBy: m.publishedBy, rows: m.rows, history: m.history };
+    for (const d of c.destinations) { const x = S.destinations.find((y) => y.id === d.id); if (x) Object.assign(x, d); }
+  }
+  function applyBootstrap(boot) {
+    applyConfig(boot);
+    S.approvals = boot.batches.map((m) => fromServer(m, S.approvals.find((b) => b.id === m.id)));
+    S.audit.length = SEED_AUDIT;
+    S.audit.push(...boot.audit);
+  }
+  // A staged row from the server, shaped like an engine record so the batch page can show it.
+  const rowRecord = (b) => (x) => ({
+    id: `${b.id}-R${x.row_no}`, sourceRecordId: x.source_ref, raw: x.raw || {}, canonical: x.mapped, status: x.status,
+    transform: { status: x.mapped ? 'DONE' : 'FAILED', issues: [] },
+    validation: { status: x.status === 'INVALID' ? 'INVALID' : x.status === 'NOT_PROCESSED' ? 'NOT_RUN' : 'VALID', issues: x.issues || [] },
+    dedup: { status: x.status === 'DUPLICATE' ? 'DUPLICATE_IN_BATCH' : x.status === 'REVIEW_REJECTED' ? 'REJECTED_REVIEW' : 'UNIQUE' },
+    primary: { status: 'NOT_ATTEMPTED', attempts: [] },
+  });
+  // Opens a batch: its rows (when not already here), mapping and history come from the server.
+  async function loadBatch(id) {
+    const d = await srv('GET', `/batches/${id}`, undefined, 'Loading batch…');
+    const b = S.approvals.find((x) => x.id === id) || (S.approvals.push(fromServer(d)), S.approvals[S.approvals.length - 1]);
+    fromServer(d, b);
+    b.history = d.history;
+    if (!b.dry) b.dry = { records: d.rows.map(rowRecord(b)), mappingRows: d.mapping_rows, dryRunId: d.validation_ref, mappingVersion: d.mapping_version };
+    return b;
+  }
+  const notSaved = (e) => { toast(e.code === 'SESSION' ? e.message : `Not saved. ${e.message}`, true); render(); };
+  // Configuration changes run in the browser first (instant screen), then on the server, which checks them
+  // again and saves them. If the server refuses, the saved configuration is loaded back.
+  for (const op of ['addSource', 'updateSource', 'setSourceEnabled', 'removeSource', 'publishMapping', 'updateDestination']) {
+    const local = E[op];
+    E[op] = (...args) => {
+      const out = local(...args);
+      if (SRV.on) {
+        srv('POST', '/config', { op, args: JSON.parse(JSON.stringify(args)) }, 'Saving…')
+          .then((c) => { applyConfig(c); render(); })
+          .catch((e) => { notSaved(e); srv('GET', '/bootstrap', undefined, null).then((b) => { applyConfig(b); render(); }).catch(() => {}); });
+      }
+      return out;
+    };
+  }
+  // Other audit entries made in the browser are sent in small groups. Changes the server makes itself
+  // (configuration, batches, sign-in) are audited there.
+  const SERVER_AUDITS = /^(SOURCE_|MAPPING_PUBLISHED|DESTINATION_UPDATED|BATCH_|ROLE_SWITCHED|LOGIN|LOGOUT)/;
+  let auditQueue = [], auditT = null;
+  E.onAudit((a) => {
+    if (!SRV.on || SERVER_AUDITS.test(a.action)) return;
+    auditQueue.push({ action: a.action, target: a.target, outcome: a.outcome, detail: a.detail, traceId: a.traceId });
+    clearTimeout(auditT);
+    auditT = setTimeout(() => { const entries = auditQueue.splice(0, 100); if (entries.length) srv('POST', '/audit', { entries }, null).catch(() => {}); }, 600);
+  });
+  function expireSession() {
+    try { sessionStorage.removeItem(TOKEN_KEY); } catch (_) { /* nothing stored */ }
+    if (!UI.user) return;
+    signOut(true);
+    UI.login.error = 'Your session ended. Sign in again.';
+    render();
+  }
+
   function startSession(user) {
     UI.user = { email: user.email, name: user.name };
     E.state.user = user.email;
@@ -1745,22 +2005,46 @@
   }
   function signIn() {
     const l = UI.login;
-    const user = findUser(l.email);
     const field = document.getElementById('login-password');
     const pw = field ? field.value : '';
-    if (!String(l.email).trim() || !pw) { l.error = 'Enter your email and password.'; return; }
-    if (!user || user.password !== pw) { l.error = 'Incorrect email or password. Check them and try again.'; return; }
+    if (!String(l.email).trim() || !pw) { l.error = 'Enter your email and password.'; return null; }
+    // Server sign-in when the API has a database; otherwise the demo accounts in this page.
+    if (SRV.available !== false) return serverSignIn(String(l.email).trim(), pw);
+    const user = findUser(l.email);
+    if (!user || user.password !== pw) { l.error = 'Incorrect email or password. Check them and try again.'; return null; }
     l.error = ''; l.email = '';
     try { sessionStorage.setItem(SESSION_KEY, user.email); } catch (_) { /* storage blocked: sign-in lasts until reload */ }
     UI.page = 'home';
     startSession(user);
     toast(`Signed in as ${user.name}.`);
+    return null;
   }
-  function signOut() {
-    try { sessionStorage.removeItem(SESSION_KEY); } catch (_) { /* nothing stored */ }
+  async function serverSignIn(email, pw) {
+    const l = UI.login;
+    if (!(await probe)) { SRV.available = false; return signIn(); }
+    try {
+      const out = await srv('POST', '/login', { email, password: pw }, 'Signing in…');
+      SRV.token = out.token;
+      try { sessionStorage.setItem(TOKEN_KEY, out.token); sessionStorage.setItem(SESSION_KEY, out.user.email); } catch (_) { /* sign-in lasts until reload */ }
+      applyBootstrap(await srv('GET', '/bootstrap', undefined, 'Loading your workspace…'));
+      SRV.on = true;
+      l.error = ''; l.email = '';
+      UI.page = 'home';
+      startSession(out.user);
+      toast(`Signed in as ${out.user.name}.`);
+    } catch (e) {
+      SRV.token = null;
+      l.error = e.status === 401 ? 'Incorrect email or password. Check them and try again.' : e.message;
+    }
+    render();
+  }
+  function signOut(quiet) {
+    if (SRV.on && SRV.token && !quiet) srv('POST', '/logout', {}, null).catch(() => {});
+    SRV.on = false; SRV.token = null;
+    try { sessionStorage.removeItem(SESSION_KEY); sessionStorage.removeItem(TOKEN_KEY); } catch (_) { /* nothing stored */ }
     // Keys and per-page state belong to the person who signed in; none of it carries over.
     Object.assign(UI.nsr, { key: '', submitKey: '', operator: '', cfg: null, households: null, deliveries: null, selected: [], preview: null, result: null, confirm: false, error: null, notes: {} });
-    Object.assign(UI, { user: null, page: 'home', modal: null, payloadView: null, wiz: newWizard(), pages: {}, expanded: new Set(), errOpen: null, toast: null, tview: 'list' });
+    Object.assign(UI, { user: null, page: 'home', modal: null, payloadView: null, wiz: newWizard(), pages: {}, expanded: new Set(), errOpen: null, toast: null, tview: 'list', batchId: null, batchReason: '' });
     E.setRole('INGESTION_OPERATOR');
   }
   document.addEventListener('submit', (e) => {
@@ -1771,6 +2055,7 @@
   });
 
   function render() {
+    if (UI.booting) { document.getElementById('app').innerHTML = html`<div class="booting" role="status"><img src="${LOGO}" alt=""><span>Loading DataBridge…</span></div>`.s; return; }
     if (!UI.user) {
       document.getElementById('app').innerHTML = loginPage().s;
       const f = document.getElementById(UI.login.email ? 'login-password' : 'login-email');
@@ -1796,18 +2081,30 @@
       if (t) c.title = t;
     });
     const arch = document.getElementById('arch-static');
-    if (arch) { const on = UI.page === 'architecture'; arch.classList.toggle('offstage', !on); arch.setAttribute('aria-hidden', String(!on)); }
+    if (arch) {
+      const on = UI.page === 'architecture';
+      arch.classList.toggle('offstage', !on); arch.setAttribute('aria-hidden', String(!on));
+    }
     if (focusId) {
       const el = document.getElementById(focusId);
       if (el && el !== document.activeElement) { el.focus(); try { if (selStart !== null) el.setSelectionRange(selStart, selStart); } catch (_) { /* not a text input */ } }
     }
   }
   const startPage = (location.hash || '').replace('#', '');
-  // A sign-in lasts for this browser tab (sessionStorage holds the email only, never a password or key).
-  let remembered = null;
-  try { remembered = findUser(sessionStorage.getItem(SESSION_KEY)); } catch (_) { /* storage blocked */ }
-  if (remembered) startSession(remembered);
-  if (PAGE_FN[startPage] && startPage !== 'run') UI.page = allowedPage(startPage);
+  // A sign-in lasts for this browser tab. sessionStorage holds the email and, with a server, the session
+  // token; never a password or an API key.
+  let remembered = null, savedToken = null;
+  try { savedToken = sessionStorage.getItem(TOKEN_KEY); remembered = findUser(sessionStorage.getItem(SESSION_KEY)); } catch (_) { /* storage blocked */ }
+  const wantPage = PAGE_FN[startPage] && startPage !== 'run' && startPage !== 'batch' ? startPage : null;
+  if (savedToken && SRV.available !== false) {
+    // Back after a refresh: load the saved workspace from the server before showing anything.
+    UI.booting = true;
+    SRV.token = savedToken;
+    probe.then((ok) => (ok ? srv('GET', '/bootstrap', undefined, null) : null)).then((boot) => {
+      if (boot) { applyBootstrap(boot); SRV.on = true; startSession(boot.user); if (wantPage) UI.page = allowedPage(wantPage); }
+    }).catch(() => { /* session ended: sign in again */ }).then(() => { UI.booting = false; render(); });
+  } else if (remembered && !savedToken) startSession(remembered);
+  if (wantPage && !UI.booting) UI.page = allowedPage(wantPage);
   render();
 
   // Mermaid fallback for local file viewing (hosted artifacts render Mermaid natively).

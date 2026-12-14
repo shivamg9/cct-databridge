@@ -75,18 +75,21 @@ test('in-file duplicates are held back and formula cells are rejected', () => {
   assert.ok(run.records.some((r) => r.validation.issues.some((i) => /formula/.test(i.message))));
 });
 
-test('cross-source NIN match is held for review and only delivered after approval', () => {
+test('each file is checked on its own: the same rows sent again are delivered again (the NSIPA Registry de-duplicates)', () => {
   const e = fresh();
-  runScenario(e, 'S01');
-  const run = runScenario(e, 'S07');
-  const held = run.records.filter((r) => r.dedup.status === 'MATCH_REVIEW');
-  assert.equal(held.length, 3);
-  held.forEach((r) => assert.equal(r.primary.status, 'NOT_ATTEMPTED'));
-  e.resolveReview(held[0].id, 'APPROVE_NEW', 'Different people, same NIN typo at source');
-  assert.equal(held[0].primary.status, 'WRITTEN');
-  e.resolveReview(held[1].id, 'REJECT', 'Same person');
-  assert.equal(held[1].primary.status, 'NOT_ATTEMPTED');
-  assert.ok(checksHold(e, [run]));
+  const f1 = runScenario(e, 'S02');
+  const f2 = runScenario(e, 'S02');
+  assert.equal(f1.records.length, f2.records.length);
+  for (const run of [f1, f2]) {
+    assert.ok(run.records.every((r) => r.dedup.status === 'UNIQUE'), 'no match against an earlier batch');
+    assert.ok(run.records.every((r) => r.primary.status === 'WRITTEN' && !r.primary.duplicatePrevented), 'every row is sent');
+  }
+  assert.notEqual(f1.records[0].idemKey, f2.records[0].idemKey, 'a new transfer is a new delivery');
+  assert.notEqual(f1.records[0].primary.masterId, f2.records[0].primary.masterId);
+  // Inside one file a repeated person is still caught.
+  const dup = runScenario(e, 'S06');
+  assert.ok(dup.records.some((r) => r.dedup.status === 'DUPLICATE_IN_BATCH'));
+  assert.ok(checksHold(e, [f1, f2]));
 });
 
 test('authentication failure fails the run at AUTHENTICATE and raises an error', () => {
@@ -255,13 +258,14 @@ test('RBAC: a role without permission is refused; denial is audited', () => {
   assert.ok(e.viewRawPayload(run.records[0].id, 'Investigating ticket DQ-1042'));
 });
 
-test('RBAC: two roles. Platform Admin has every permission, Operator pushes and sends', () => {
-  assert.deepEqual(Object.keys(DB.ROLES), ['PLATFORM_ADMIN', 'INGESTION_OPERATOR']);
+test('RBAC: three roles. Platform Admin has every permission, Operator pushes and sends, Approver approves batches', () => {
+  assert.deepEqual(Object.keys(DB.ROLES), ['PLATFORM_ADMIN', 'INGESTION_OPERATOR', 'APPROVER']);
   const all = DB.PERMISSIONS.map(([p]) => p);
   const matrix = Object.fromEntries(Object.entries(DB.ROLES).map(([k, r]) => [k, all.filter((p) => r.perms.includes(p))]));
   assert.deepEqual(matrix.PLATFORM_ADMIN, all, 'admin holds every permission, payload.view included');
   assert.deepEqual(matrix.INGESTION_OPERATOR, ['source.test', 'run.start', 'run.retry', 'run.reconcile', 'error.resolve', 'report.download', 'nsr.preview', 'nsr.submit']);
-  for (const p of ['audit.view', 'security.view', 'payload.view', 'source.edit', 'mapping.edit', 'destination.edit']) assert.ok(!matrix.INGESTION_OPERATOR.includes(p), `operator must not have ${p}`);
+  for (const p of ['audit.view', 'security.view', 'payload.view', 'source.edit', 'mapping.edit', 'destination.edit', 'batch.approve']) assert.ok(!matrix.INGESTION_OPERATOR.includes(p), `operator must not have ${p}`);
+  assert.deepEqual(matrix.APPROVER, ['report.download', 'nsr.preview', 'batch.approve']);
   for (const r of Object.values(DB.ROLES)) for (const p of r.perms) assert.ok(all.includes(p), `unknown permission ${p}`);
 });
 
@@ -338,4 +342,51 @@ test('replica: false: one registry. No replication stage, nothing waits on a sec
   }
   e.advanceClock(600000);
   assert.ok(!e.state.errors.some((x) => /^REPLICA_/.test(x.code)), 'no replication exceptions');
+});
+
+test('approval: a batch is transferred only after another person approves it, and every step is audited', () => {
+  const e = fresh();
+  e.setRole('INGESTION_OPERATOR');
+  e.state.user = 'op@x';
+  const file = e.sampleFile('good', 'SRC-LGA-UPLOAD');
+  const dry = e.dryRun('SRC-LGA-UPLOAD', { mode: 'IMPORT', file });
+  const runs = e.state.runs.length;
+  const b = e.submitBatch('SRC-LGA-UPLOAD', { mode: 'IMPORT', file, dry });
+  assert.equal(b.status, 'AWAITING_APPROVAL');
+  assert.equal(e.state.runs.length, runs, 'nothing runs before approval');
+  assert.throws(() => e.transferBatch(b.id), /approved/);
+  assert.throws(() => e.decideBatch(b.id, 'APPROVE'), /permission: batch.approve/);
+  e.setRole('PLATFORM_ADMIN');
+  assert.throws(() => e.decideBatch(b.id, 'APPROVE'), /Another person/, 'maker cannot be checker');
+  e.setRole('APPROVER');
+  e.state.user = 'ap@x';
+  assert.throws(() => e.decideBatch(b.id, 'RETURN', ' '), /reason/);
+  e.decideBatch(b.id, 'APPROVE');
+  assert.throws(() => e.decideBatch(b.id, 'RETURN', 'late'), /already/);
+  assert.throws(() => e.transferBatch(b.id), /permission: run.start/, 'the approver does not transfer');
+  e.setRole('INGESTION_OPERATOR');
+  e.state.user = 'op@x';
+  const run = e.transferBatch(b.id);
+  assert.equal(run.approvedBy, 'ap@x');
+  assert.equal(run.batchId, b.id);
+  assert.equal(b.status, 'TRANSFERRED');
+  e.runToCompletion(run);
+  assert.equal(run.records.length, b.counts.received);
+  assert.deepEqual(e.state.audit.filter((a) => a.target === b.id && a.outcome === 'SUCCESS').map((a) => a.action), ['BATCH_SUBMITTED', 'BATCH_APPROVED', 'BATCH_TRANSFERRED']);
+  assert.ok(e.state.audit.some((a) => a.target === b.id && a.action === 'BATCH_APPROVAL_DENIED'));
+});
+
+test('approval: a mapping changed after approval blocks the transfer', () => {
+  const e = fresh();
+  e.setRole('INGESTION_OPERATOR');
+  e.state.user = 'op@x';
+  const file = e.sampleFile('good', 'SRC-LGA-UPLOAD');
+  const b = e.submitBatch('SRC-LGA-UPLOAD', { mode: 'IMPORT', file, dry: e.dryRun('SRC-LGA-UPLOAD', { mode: 'IMPORT', file }) });
+  e.setRole('APPROVER');
+  e.state.user = 'ap@x';
+  e.decideBatch(b.id, 'APPROVE');
+  e.state.mappings['SRC-LGA-UPLOAD'].version += 1;
+  e.setRole('INGESTION_OPERATOR');
+  assert.throws(() => e.transferBatch(b.id), /mapping changed/);
+  assert.equal(b.status, 'APPROVED');
 });

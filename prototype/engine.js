@@ -160,13 +160,15 @@
     ['security.view', 'View security configuration'],
     ['nsr.preview', 'Check households and view NSIPA Registry deliveries'],
     ['nsr.submit', 'Send households to the NSIPA Registry'],
+    ['batch.approve', 'Approve or return import batches'],
   ];
 
-  // Two roles. Platform Admin holds every permission; Operator adds records and sends them to the
-  // NSIPA Registry but has no Settings.
+  // Three roles. Platform Admin holds every permission; Operator imports records and sends them to the
+  // NSIPA Registry but has no Settings; Approver reviews import batches before anything is transferred.
   const ROLES = {
     PLATFORM_ADMIN: { label: 'Platform Admin', perms: PERMISSIONS.map(([p]) => p) },
     INGESTION_OPERATOR: { label: 'Operator', perms: ['source.test', 'run.start', 'run.retry', 'run.reconcile', 'error.resolve', 'report.download', 'nsr.preview', 'nsr.submit'] },
+    APPROVER: { label: 'Approver', perms: ['batch.approve', 'report.download', 'nsr.preview'] },
   };
   // Roles that no longer exist. State saved under one of them continues as Operator.
   const RETIRED_ROLES = ['SOURCE_CONFIG_ADMIN', 'DATA_QUALITY_ANALYST', 'AUDITOR', 'READ_ONLY'];
@@ -182,7 +184,6 @@
     { id: 'S04', title: 'Invalid field formats', source: 'SRC-STATE-JOSH', mode: 'API', sim: { invalid: 5 }, expect: 'Bad NIN, phone, date and account values rejected with field-level reasons.' },
     { id: 'S05', title: 'Source schema change', source: 'SRC-STATE-JOSH', mode: 'API', sim: { schemaDrift: true }, expect: 'Run stops at schema check; nothing is delivered.' },
     { id: 'S06', title: 'Duplicate source records (file)', source: 'SRC-LGA-UPLOAD', mode: 'IMPORT', file: 'duplicates', expect: 'In-file duplicates held back; formula cell neutralised and rejected.' },
-    { id: 'S07', title: 'Cross-source duplicate needs review', source: 'SRC-STATE-JOSH', mode: 'API', sim: { crossSource: 3 }, expect: '3 records share a NIN with NASSCO records and wait for review.' },
     { id: 'S08', title: 'Source authentication failure', source: 'SRC-NSR-NASSCO', mode: 'API', sim: { authFail: true }, expect: 'Run fails at authentication; no data fetched.' },
     { id: 'S09', title: 'API timeout and rate limit', source: 'SRC-NSR-NASSCO', mode: 'API', sim: { rateLimit: true, pageTimeout: true, pages: 4, pageSize: 8 }, expect: '429 and a timeout are retried with backoff; run completes.' },
     { id: 'S10', title: 'Temporary SR1 failure, then retry succeeds', source: 'SRC-NSR-NASSCO', mode: 'API', sim: { transient: 4 }, expect: '4 records wait for retry; advance the clock or retry to deliver.' },
@@ -499,10 +500,13 @@
       destinations: [],
       mappings: {},
       runs: [],
+      // Import batches sent for approval. A batch becomes a run only after an approver approves it.
+      approvals: [],
       errors: [],
       audit: [],
       blockedAttempts: [],
-      master: { byKey: new Map(), bySourceKey: new Map(), byNin: new Map(), records: new Map() },
+      // Simulated NSIPA Registry (destination), not a DataBridge store: idempotency keys of this session's writes.
+      master: { byKey: new Map(), records: new Map() },
       replica: new Map(),
       seq: { run: 0, err: 0, aud: 0, master: 0, ingest: 0, batch: 0, dry: 0, hh: 100, id: 1000 },
       counters: { duplicatesPrevented: 0 },
@@ -516,9 +520,14 @@
 
     // ---- RBAC + audit --------------------------------------------------------
     const can = (perm) => roleOf(state.role).perms.includes(perm);
+    // A listener (the console, when it has a server) receives each new entry to store it.
+    let auditListener = null;
+    const onAudit = (fn) => { auditListener = fn; };
     function audit(action, target, outcome, detail) {
       const id = `AUD-${pad(++state.seq.aud, 6)}`;
-      state.audit.push({ id, at: state.now, actor: state.user, role: state.role, action, target, outcome: outcome || 'SUCCESS', detail: detail || '', traceId: 'tr-' + sha256(id + state.now).slice(0, 12) });
+      const entry = { id, at: state.now, actor: state.user, role: state.role, action, target, outcome: outcome || 'SUCCESS', detail: detail || '', traceId: 'tr-' + sha256(id + state.now).slice(0, 12) };
+      state.audit.push(entry);
+      if (auditListener) auditListener(entry);
       return id;
     }
     function authz(perm, target) {
@@ -840,7 +849,7 @@
         mappingVersion: sim.mappingBreak ? `${mp.version}-draft` : mp.version, mappingRows: rows, transformVersion: mp.transformVersion,
         stages: (mode === 'API' ? API_STAGES : FILE_STAGES).map((k) => ({ key: k, label: STAGE_LABELS[k], status: 'PENDING', startedAt: null, endedAt: null, inCount: null, outCount: null, failCount: null, note: '' })),
         stageIdx: 0, fatal: null, blocked: false, records: [], batches: [], events: [], apiStats: { pages: 0, requests: 0, retries: 0, throttled: 0, timeouts: 0 },
-        file: o.file || null, dryRun: !!o.dryRun, approvedBy: o.approvedBy || null, dryRunRef: o.dryRunRef || null,
+        file: o.file || null, staged: o.staged || null, dryRun: !!o.dryRun, approvedBy: o.approvedBy || null, dryRunRef: o.dryRunRef || null,
         reconciliation: null, auditIds: [],
       };
       if (!o.dryRun) {
@@ -897,14 +906,6 @@
       const r2 = mulberry32((run.sim.seed || 0) + state.seq.run * 131 + count);
       const people = makeHouseholds(r2, count, { serialPrefix: s.id === 'SRC-STATE-JOSH' ? 'JSH-HH' : 'NSR-HH', serialBase: (state.seq.hh += 50), idBase: (state.seq.id += count + 5), now: state.now });
       const sim = run.sim;
-      if (sim.crossSource) {
-        // Re-use NINs already delivered to the master from *another* source.
-        const foreign = [...state.master.records.values()].filter((x) => x.sourceId !== run.sourceId && x.nin);
-        for (let i = 0; i < Math.min(sim.crossSource, foreign.length); i++) {
-          people[i * 2].nin = foreign[i].nin; people[i * 2].has_nin = true;
-          people[i * 2].given = foreign[i].given || people[i * 2].given;
-        }
-      }
       const payloads = people.map((p) => RENDERERS[s.layout](p));
       let k = 3;
       for (let i = 0; i < (sim.missing || 0); i++) FAULTS.missing[s.layout](payloads[(k += 5) % payloads.length]);
@@ -920,7 +921,7 @@
       return {
         id: `${run.id}-R${pad(idx + 1, 3)}`, runId: run.id, sourceId: run.sourceId, seq: idx + 1,
         sourceRecordId, sourceVersion, sourceUpdatedAt: updatedAt || null, sourceKey,
-        idemKey: sha256(`${sourceKey}|${sourceVersion}|${JSON.stringify(payload)}`).slice(0, 32),
+        idemKey: sha256(`${run.id}|${sourceKey}|${sourceVersion}|${JSON.stringify(payload)}`).slice(0, 32),
         traceId: `${run.traceId}/${idx + 1}`, batchId: null, raw: payload, canonical: null,
         transform: { status: 'NOT_RUN', issues: [] }, validation: { status: 'NOT_RUN', issues: [] },
         dedup: { status: 'NOT_RUN', matchedWith: null, rule: null, reviewDecision: null },
@@ -959,7 +960,7 @@
       EXTRACT(run, st) {
         const s = getSource(run.sourceId);
         const pages = run.sim.pages || 3, size = run.sim.pageSize || 10;
-        const items = generateRecords(run, pages * size);
+        const items = run.staged ? run.staged.map((p) => ({ payload: p, updatedAt: null })) : generateRecords(run, pages * size);
         for (let p = 0; p < pages; p++) {
           run.apiStats.requests++;
           if (run.sim.rateLimit && p === 1) {
@@ -1062,7 +1063,7 @@
       },
       DEDUPLICATE(run, st) {
         const seenKey = new Map(), seenNin = new Map();
-        let dup = 0, review = 0, updates = 0;
+        let dup = 0;
         for (const r of run.records) {
           r.times.dedupAt = state.now;
           if (r.validation.status !== 'VALID') continue;
@@ -1077,21 +1078,13 @@
           }
           seenKey.set(personKey, r.id);
           if (c.nin) seenNin.set(c.nin, r.id);
-          const existingBySource = state.master.bySourceKey.get(r.sourceKey);
-          const existingNin = c.nin && state.master.byNin.get(c.nin);
-          if (existingNin && existingNin.sourceId !== run.sourceId) {
-            r.dedup = { status: 'MATCH_REVIEW', matchedWith: existingNin.masterId, rule: `NIN matches ${existingNin.masterId} from ${existingNin.sourceId}`, reviewDecision: null };
-            review++;
-            if (!run.dryRun) raise('MATCH_REQUIRES_REVIEW', { sourceId: run.sourceId, runId: run.id, recordId: r.id, record: r, detail: `${r.dedup.rule}. Cross-source match is never merged automatically.`, traceId: r.traceId });
-            continue;
-          }
-          if (existingBySource) { r.dedup = { status: 'UPDATE', matchedWith: existingBySource.masterId, rule: 'same source key; upsert as new version', reviewDecision: null }; updates++; }
-          else r.dedup = { status: 'UNIQUE', matchedWith: null, rule: 'no match on NIN / name+DOB+sex+household', reviewDecision: null };
+          // Only this file is checked. Matching against earlier batches or other sources is the NSIPA Registry's job.
+          r.dedup = { status: 'UNIQUE', matchedWith: null, rule: 'no duplicate in this file (NIN / name+DOB+sex+household)', reviewDecision: null };
         }
         st.inCount = run.records.filter((r) => r.validation.status === 'VALID').length;
-        st.outCount = st.inCount - dup - review; st.failCount = dup + review;
-        st.note = `${dup} in-batch duplicate(s), ${review} cross-source match(es) for review, ${updates} update(s) of existing master records`;
-        if (dup || review) st.status = 'WARN';
+        st.outCount = st.inCount - dup; st.failCount = dup;
+        st.note = `${dup} duplicate(s) in this file; earlier batches are not checked (the NSIPA Registry de-duplicates)`;
+        if (dup) st.status = 'WARN';
         if (run.dryRun) {
           // Dry run stops here: nothing leaves the middleware.
           for (let i = run.stageIdx + 1; i < run.stages.length; i++) { run.stages[i].status = 'SKIPPED'; run.stages[i].note = 'Dry run: not executed'; }
@@ -1201,12 +1194,9 @@
     function destinationWrite(r) {
       const existing = state.master.byKey.get(r.idemKey);
       if (existing) return { http: 200, duplicate: true, masterId: existing.masterId };
-      const prev = state.master.bySourceKey.get(r.sourceKey);
-      const masterId = prev ? prev.masterId : `SR1-${pad(++state.seq.master, 7)}`;
-      const rec = { masterId, idemKey: r.idemKey, runId: r.runId, recordId: r.id, sourceId: r.sourceId, sourceKey: r.sourceKey, nin: r.canonical.nin || null, given: r.canonical.given_name, version: prev ? prev.version + 1 : 1, committedAt: state.now };
+      const masterId = `SR1-${pad(++state.seq.master, 7)}`;
+      const rec = { masterId, idemKey: r.idemKey, runId: r.runId, recordId: r.id, sourceId: r.sourceId, sourceKey: r.sourceKey, nin: r.canonical.nin || null, given: r.canonical.given_name, version: 1, committedAt: state.now };
       state.master.byKey.set(r.idemKey, rec);
-      state.master.bySourceKey.set(r.sourceKey, rec);
-      if (rec.nin && !state.master.byNin.has(rec.nin)) state.master.byNin.set(rec.nin, rec);
       state.master.records.set(masterId, rec);
       return { http: 201, duplicate: false, masterId, version: rec.version };
     }
@@ -1418,6 +1408,63 @@
       runToCompletion(run);
       run.dryRunId = `DRY-${pad(++state.seq.dry, 4)}`;
       audit('DRY_RUN_EXECUTED', `${sourceId} ${run.dryRunId}`, run.fatal || run.blocked ? 'FAILURE' : 'SUCCESS', `${run.records.length} records evaluated; nothing delivered`);
+      return run;
+    }
+
+    // ---- approval (maker-checker) -------------------------------------------
+    // The operator sends a validated batch for approval; nothing is written. An approver approves it or
+    // returns it with a reason. Only an approved batch can be transferred, by the operator, through the
+    // normal run. Each step is in the audit log under the batch reference.
+    const getBatch = (id) => state.approvals.find((b) => b.id === id);
+    function submitBatch(sourceId, o) {
+      authz('run.start', sourceId);
+      const dry = o.dry;
+      if (!dry || dry.fatal || dry.blocked || !dry.dryRunId) throw new Error('Validate the batch before sending it for approval.');
+      const cls = dry.records.map(classify);
+      const passed = cls.filter((c) => c === 'ACCEPTED').length;
+      if (!passed) throw new Error('No valid records to send for approval.');
+      const issues = cls.filter((c) => c === 'INVALID').length;
+      const s = getSource(sourceId);
+      const b = {
+        id: o.id || `BAT-${dayKey(state.now).replace(/-/g, '')}-${pad(state.approvals.length + 1, 3)}`, sourceId, sourceName: s.name, mode: o.mode, file: o.file || null, sim: o.sim || {},
+        dry, dryRunRef: dry.dryRunId, mappingVersion: dry.mappingVersion,
+        counts: { received: dry.records.length, passed, issues, excluded: dry.records.length - passed - issues },
+        status: 'AWAITING_APPROVAL', submittedBy: state.user, submittedAt: state.now, decidedBy: null, decidedAt: null, reason: '', runId: null,
+      };
+      state.approvals.push(b);
+      audit('BATCH_SUBMITTED', b.id, 'SUCCESS', `${s.name} · ${passed} of ${b.counts.received} records · validation ${dry.dryRunId}`);
+      return b;
+    }
+    function decideBatch(id, decision, reason) {
+      authz('batch.approve', id);
+      const b = getBatch(id);
+      if (!b) throw new Error('Batch not found.');
+      if (b.status !== 'AWAITING_APPROVAL') throw new Error('This batch has already been decided.');
+      if (b.submittedBy === state.user) {
+        audit('BATCH_APPROVAL_DENIED', id, 'DENIED', 'The person who sent a batch cannot approve it');
+        throw new Error('You sent this batch. Another person must approve it.');
+      }
+      const why = String(reason || '').trim();
+      if (decision === 'RETURN' && !why) throw new Error('Enter the reason for returning this batch.');
+      Object.assign(b, { status: decision === 'APPROVE' ? 'APPROVED' : 'RETURNED', decidedBy: state.user, decidedAt: state.now, reason: why });
+      audit(decision === 'APPROVE' ? 'BATCH_APPROVED' : 'BATCH_RETURNED', id, 'SUCCESS', why);
+      return b;
+    }
+    function transferBatch(id) {
+      authz('run.start', id);
+      const b = getBatch(id);
+      if (!b) throw new Error('Batch not found.');
+      if (b.status !== 'APPROVED') throw new Error('Only an approved batch can be transferred.');
+      // The approver approved what the validation showed; a changed mapping would transfer something else.
+      if (state.mappings[b.sourceId].version !== b.mappingVersion) throw new Error('The field mapping changed after approval. Import the file again.');
+      const raws = b.dry.records.map((r) => r.raw || {});
+      const headers = (b.file && b.file.headers) || [...new Set(raws.flatMap((o) => Object.keys(o)))];
+      const file = b.mode === 'IMPORT' ? { ...(b.file || {}), text: null, rows: [headers].concat(raws.map((o) => headers.map((h) => (o[h] === undefined ? '' : o[h])))) } : null;
+      const run = startRun(b.sourceId, { mode: b.mode, sim: { ...b.sim }, file, staged: b.mode === 'API' ? raws : null, approvedBy: b.decidedBy, dryRunRef: b.dryRunRef });
+      if (run.blocked) return run;
+      Object.assign(b, { status: 'TRANSFERRED', runId: run.id });
+      run.batchId = b.id;
+      run.auditIds.push(audit('BATCH_TRANSFERRED', id, 'SUCCESS', `Transfer ${run.id}`));
       return run;
     }
 
@@ -1638,11 +1685,11 @@
     }
 
     return {
-      state, schema, can, setRole, getSource, getRun, findRecord, runStatus, classify,
+      state, schema, can, setRole, onAudit, getSource, getRun, findRecord, runStatus, classify,
       addSource, updateSource, updateDestination, setSourceEnabled, removeSource, sourceDependencies, testConnection, checkOutboundUrl,
       sourceFieldsFor, validateMapping, publishMapping, testMapping, applyMapping, validateCanonical,
       validateUpload, checkHeaders, sampleFile, parseCsv,
-      startRun, stepRun, runToCompletion, dryRun, advanceClock, retryRecords, reconcileRun, resolveReview, resolveError,
+      startRun, stepRun, runToCompletion, dryRun, advanceClock, getBatch, submitBatch, decideBatch, transferBatch, retryRecords, reconcileRun, resolveReview, resolveError,
       viewRawPayload, metrics, analytics, reconcileSummary, filterRuns, runReport, lineage, backoffMs, countPrimary,
     };
   }
@@ -1656,7 +1703,7 @@
     // [offset before "now", scenario, let the retry scheduler / replica monitor settle afterwards]
     const plan = [
       [6 * DAY + 5 * H, 'S01', true], [6 * DAY + 3 * H, 'S02', true], [5 * DAY + 6 * H, 'S03', true], [5 * DAY + 2 * H, 'S01', true],
-      [4 * DAY + 5 * H, 'S04', true], [4 * DAY + 3 * H, 'S10', true], [3 * DAY + 5 * H, 'S07', true], [3 * DAY + 2 * H, 'S02', true],
+      [4 * DAY + 5 * H, 'S04', true], [4 * DAY + 3 * H, 'S10', true], [3 * DAY + 5 * H, 'S04', true], [3 * DAY + 2 * H, 'S02', true],
       [2 * DAY + 6 * H, 'S11', true], [2 * DAY + 3 * H, 'S09', true], [1 * DAY + 7 * H, 'S08', true], [1 * DAY + 5 * H, 'S14', true],
       [1 * DAY + 3 * H, 'S06', true], [4 * H, 'S15', true], [90 * MIN, 'S12', true], [20 * MIN, 'S10', false], [40000, 'S13', false],
     ];
@@ -1672,7 +1719,7 @@
       if (settle) engine.advanceClock(90000);
     }
     // Leaves live work for the demo: S12 unknown outcomes, S10 retries due, S13 replica lag,
-    // S11/S15 dead letters, S14 replica failures, S07 match reviews.
+    // S11/S15 dead letters, S14 replica failures.
     st.now = Math.max(st.now, real);
   }
 

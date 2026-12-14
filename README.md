@@ -17,11 +17,12 @@ The console is written for government operators. It is concise and uses standard
 
 - **One terminology module.** Engine error codes, statuses, stages and audit actions get short labels in one place, `prototype/ui-terms.js`. Titles are at most 4 words and explanations at most 12, which the tests check. The engine keeps its internal codes unchanged.
 - **Technical details on request.** Raw codes, trace IDs, idempotency keys and delivery responses appear only in collapsed "Technical details" sections. These are shown to administrators, data quality analysts and auditors. Hiding them is a presentation choice, not a security control; the engine's permission checks are what protect actions.
-- **Four sections.** Home, Add Records, Transfers and Settings. Operators see the first three; Settings (sources, field mapping, destinations, audit log, access control, and advanced pages such as reconciliation, data quality, lineage and system details) is shown only to administrators, analysts and auditors.
-- **Home.** Records received, records transferred, needs attention, and one action: *Add Records*.
-- **Add Records in three steps.** Select Source → Upload or Receive → Review and Submit. Mapping, validation and duplicate checks run automatically ("20 records checked. 18 valid. 2 need correction.").
-- **Transfers.** One list with four statuses (Completed, Processing, Needs Attention, Failed) and a Needs Attention view. Each transfer opens as a short summary; the full diagnostics are under *Advanced Details* for authorised roles.
-- The console opens as the Transfer operator. Switch roles with *Acting as*.
+- **Four sections.** Home, Data Imports, Transfers and Settings. Operators see the first three; Settings (sources, field mapping, destinations, audit log, access control, and advanced pages such as reconciliation, data quality, lineage and system details) is shown only to administrators, analysts and auditors.
+- **Home.** Records received, records transferred, needs attention, and one action: *Data Imports*.
+- **Data Imports in three steps.** Select Source → Upload or Receive → Review and Submit. Mapping, validation and duplicate checks run automatically ("20 records checked. 18 valid. 2 need correction.").
+- **Approval (maker-checker).** *Review and Submit* sends the validated batch for approval; nothing is written yet. An **Approver** opens it from *Transfers → Awaiting approval*, checks the totals and the rows left out, and approves it or returns it with a reason. Only then can the Operator choose **Transfer to NSIPA Registry**, which runs the normal transfer (and the automatic send, if its keys are entered). The person who sent a batch cannot approve it, a mapping changed after approval blocks the transfer, and each step is in the audit log and the batch's *Download audit report*.
+- **Transfers (Transfer history).** One card per batch, filtered by *All batches*, *Awaiting approval*, *Needs attention* (including returned batches) and *Sent to NSIPA Registry*. Each transfer opens as a short summary; the full diagnostics are under *Advanced Details* for authorised roles.
+- **Sign in** with one of three demo accounts: `operator@databridge.com` / `Operator@123`, `approver@databridge.com` / `Approver@123`, `admin@databridge.com` / `Admin@123`. The Approver sees Home and Transfers only.
 
 > **Everything external is simulated.** No NASSCO, state registry or OpenG2P system is contacted. All people and identifiers are synthetic: NINs start with `99`, and every record carries `synthetic = true`. The browser engine stands in for the backend.
 
@@ -42,23 +43,28 @@ Rebuild the generated files after changing the build sheet or any diagram:
 
 ```bash
 python -I scripts/build.py ../NSR_Registry_Build_Sheet.xlsx   # needs openpyxl
-node --test                                                  # 26 engine + 11 terminology + 21 API + 28 NSR + 9 UI tests, Node 18+
+node --test                                                  # engine, terminology, API, NSR and UI tests, Node 18+
+# PostgreSQL tests (they wipe the database they are given):
+#   TEST_DATABASE_URL=postgres://databridge:<password>@localhost:5432/databridge_test node --test
 ```
 
 `node --test` with no argument finds `tests/*.test.js` on Node 18–22. Avoid `node --test tests/`: from Node 21 it treats `tests/` as a file and fails. The 9 UI tests need jsdom and are reported as skipped without it.
 
 ## Run with Docker Desktop (local demo)
 
-Two containers on one Compose network:
+Two containers on one Compose network, and PostgreSQL:
 
 | Container | Image | Role | Reachable at |
 |---|---|---|---|
 | `frontend` | `nginx:alpine` | Serves `prototype/` and proxies `/api/` to the backend | `http://localhost:8080` (localhost only) |
-| `backend` | `node:22-alpine` | `node server/api.js --seed-demo`, demo mode, records on the `databridge-data` volume | Compose network only; no host port |
+| `backend` | `node:22-alpine` | `node server/api.js --seed-demo`, demo mode | Compose network only; no host port |
+| PostgreSQL | your local server (or `docker-compose.postgres.yml`) | Configuration, import batches, users, outbox, deliveries, audit log | `DATABASE_URL_DOCKER` in `.env` |
 
-**Two separate components.** The console's ingestion (*Add Records*, transfers, exceptions) runs entirely in the browser on simulated data and does not call the API. The API is a separate service with its own record store. Records pushed to the API do not appear in the console, and the reverse.
+**What is saved.** With a database, sign-in, sources, field mappings, the destination, import batches (with every staged row), approvals, transfer results, the NSIPA outbox and deliveries, and the audit log are stored in PostgreSQL ([server/db/schema.sql](server/db/schema.sql)). A rename or a new mapping is there after a refresh and for every user. The pipeline steps themselves (parse, map, validate, transfer) still run in the browser on the approved rows; the demo transfer history before your first import is simulated.
 
-**Prerequisites:** Docker Desktop running (Linux containers), and Node 18+ on the host to generate a key.
+**One file at a time.** DataBridge checks each file on its own, including duplicates inside that file. It never compares a batch with earlier batches or other sources, and it sends every approved batch, even rows sent before. Finding the same person across batches is the NSIPA Registry's job.
+
+**Prerequisites:** Docker Desktop running (Linux containers), Node 18+ on the host to generate a key, and PostgreSQL 14+ with a database and login role for DataBridge (the tables are created on first start).
 
 **1. Configure `.env`** (once). It is git-ignored and never copied into an image.
 
@@ -69,6 +75,8 @@ $key = node -e "console.log(require('crypto').randomBytes(24).toString('base64ur
 ```
 
 The stack always runs in **demo mode**: only synthetic records are accepted (`synthetic` must be true, and NINs must start with `99`). Pull returns the stored synthetic values unmasked (`DATABRIDGE_UNMASKED_PULL=true`, the compose default); set `DATABRIDGE_UNMASKED_PULL=false` in `.env` for masked pulls. No full-access key is configured. The mode is fixed in `docker-compose.yml` and cannot be switched from `.env`. Integration mode is a separate, deliberate setup (see [docs/api/openg2p-integration.md](docs/api/openg2p-integration.md)).
+
+Then set `DATABASE_URL` (the server on the host) and `DATABASE_URL_DOCKER` (the same database as the container sees it, `host.docker.internal`) in `.env`. Without a database of your own: `docker compose -f docker-compose.yml -f docker-compose.postgres.yml up -d` runs one in Compose (set `POSTGRES_PASSWORD`). On the first start JSON-file records and deliveries from older versions are imported once.
 
 **2. Build and start**
 
@@ -112,7 +120,8 @@ docker compose down -v
 **Limitations of the local demo**
 
 - Plain HTTP on localhost. There is no TLS, and the API key travels unencrypted (acceptable only on this machine).
-- One backend process with a JSON-file store, which is not suitable for concurrent instances or large volumes ([storage limits](docs/api/openg2p-integration.md)).
+- One backend process. Sessions are held in its memory, so a restart signs everyone out. The record and delivery stores keep a copy in memory and write changes to PostgreSQL in the background.
+- Staged row values and outbox records are removed after `DATABRIDGE_STAGING_RETENTION_DAYS` (30). Batch counts, deliveries and the audit log stay; the audit log cannot be changed (a database trigger refuses it).
 - The console needs internet access for Excel parsing (SheetJS from cdnjs) and for the System Details diagrams (Mermaid). CSV uploads and demo files work offline.
 - No OpenG2P, NASSCO or state registry is contacted. Everything is synthetic.
 
@@ -144,8 +153,8 @@ DataBridge can send households to the NSR Household Register through `POST /part
 
 - **Off by default** (`NSR_WEBHOOK_ENABLED=false`): preview works, nothing is sent. The base `docker-compose.yml` fixes it off; `docker-compose.nsr-mock.yml` turns it on against a local mock only.
 - **API**: `/api/v1/nsr/config`, `/households`, `/preview`, `/submit`, `/submit/batch`, `/deliveries[/{id}[/retry|/reconcile]]`. Submitting needs a separate key (`DATABRIDGE_NSR_SUBMIT_KEY`) and an `X-Operator-Id`.
-- **Console**: Transfers → Send to NSR. It lists records on the server. Add Records runs in the browser, so its records reach the server through **Save to Server** on the finished transfer, or when you Connect or Refresh on Send to NSR. Reloading the page before that loses them. To load a sheet without the console: `node scripts/load-households-csv.js docs/samples/nsr-test-households.csv --url <base url>`.
-- **Automatic send** (`NSR_WEBHOOK_AUTO_SEND=true`, off by default): with the keys entered on the review step of Add Records, submitting a transfer saves it and queues its households. The server sends them in the background in batches, and skips any household that is blocked or already sent. Send History on Transfers → Send to NSR lists every send with its timestamps, and can be downloaded as CSV.
+- **Console**: Transfers → Send to NSR. It lists records on the server. Data Imports runs in the browser, so its records reach the server through **Save to Server** on the finished transfer, or when you Connect or Refresh on Send to NSR. Reloading the page before that loses them. To load a sheet without the console: `node scripts/load-households-csv.js docs/samples/nsr-test-households.csv --url <base url>`.
+- **Automatic send** (`NSR_WEBHOOK_AUTO_SEND=true`, off by default): with the keys entered on the approved batch, **Transfer to NSIPA Registry** saves it and queues its households. The server sends them in the background in batches, and skips any household that is blocked or already sent. Send History on Transfers → Send to NSR lists every send with its timestamps, and can be downloaded as CSV.
 - **Never sent on its own**: not at startup, not on seed, push or pull. Uncertain outcomes are reconciled by a person, never resent blindly.
 - **Real NSR**: a single synthetic household reached the NSR Household intake form on 5 Nov 2026 (`docker-compose.nsr-real.yml` points the local stack at it). Batches are not yet proven there. Open questions for the NSR team (signature, authentication, commit status, code values, defaults) are listed in the integration reference.
 
@@ -197,13 +206,13 @@ Pending before connecting to the real NSR (details in [nsr-webhook-integration.m
 2. **Top bar.**
    - **Acting as** switches role. Read-only disables every action with a reason, and the engine refuses and audits any attempt.
    - **+30 s / +3 min** advances the demo clock, which runs the retry scheduler and the replication monitor.
-3. **Switch to Platform admin, then Add Records → Demo Tools → S12, write outcome unknown.** Open *Advanced Details* to watch the progress steps. The transfer ends as *Reconciliation pending*: Master Registry 1 holds 2 records whose writes were never confirmed.
+3. **Switch to Platform admin, then Data Imports → Demo Tools → S12, write outcome unknown.** Open *Advanced Details* to watch the progress steps. The transfer ends as *Reconciliation pending*: Master Registry 1 holds 2 records whose writes were never confirmed.
 4. **Reconcile.** It queries Master Registry 1 by idempotency key. 2 records are confirmed without resending, and 2 are resent. Press **+30 s** and the transfer becomes *Completed*, with no duplicate created.
 5. **S10, temporary write failure.** 4 records are *Retry scheduled*, and the **Write attempts** tab lists them. Press **+30 s** and the scheduler writes them.
 6. **S13, replication delayed.** Records are written to Master Registry 1 but Master Registry 2 lags. Advanced Details shows *Replication pending*, then *Replication delayed* after 60 s. Press **+3 min** and replication is confirmed.
 7. **S06, duplicates in file.** Duplicates are held back, and a `=HYPERLINK(...)` cell is highlighted in the preview and rejected.
 8. **S18, malicious upload.** A file named `.xlsx` that is actually HTML is quarantined and never parsed.
-9. **Operator journey.** As Transfer operator: **Add Records** → NASSCO National Social Registry → *Demo Files → Duplicates* → **Review and Submit** → **Done**. Then **Transfers → Needs Attention** (*Retry*, *Reconcile*, *View*, *Mark Reviewed*). As an administrator, open **Settings** for sources, mapping, lineage and reconciliation.
+9. **Operator journey.** As Transfer operator: **Data Imports** → NASSCO National Social Registry → *Sample Files → Duplicates* → **Send for Approval**. Sign in as the Approver → **Review** → **Approve batch**. Sign in as the Operator again → open the batch → **Transfer to NSIPA Registry** → **Done**. Then **Transfers → Needs Attention** (*Retry*, *Reconcile*, *View*, *Mark Reviewed*). As an administrator, open **Settings** for sources, mapping, lineage and reconciliation.
 
 ## What is implemented vs simulated
 

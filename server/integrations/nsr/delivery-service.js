@@ -111,8 +111,8 @@ function createNsrService({ cfg, records, deliveries, log, now, send }) {
     if (invalid.length) {
       throw new NsrError(422, 'VALIDATION_FAILED', 'One or more households cannot be sent; nothing was sent', invalid.map((h) => ({ household_serial: h.household_serial, errors: h.errors })));
     }
-    const clashes = built.map((h) => clashFor(h, body.resubmit === true)).filter(Boolean);
-    if (clashes.length) throw new NsrError(409, 'DUPLICATE_SUBMISSION', 'Already sent or being sent; nothing was sent. A changed household that NSIPA Registry already accepted needs "resubmit": true.', clashes);
+    // No check against earlier deliveries: each batch is sent as it is, and the NSIPA Registry finds duplicates.
+    // A repeated request is made safe by the Idempotency-Key above, and a retry reuses its own delivery.
 
     const d = newDelivery(built, format, { operator, idempotencyKey, resubmit: body.resubmit === true, origin: 'manual' });
     const bytes = Buffer.byteLength(JSON.stringify(envelopeFor(d)));
@@ -122,17 +122,6 @@ function createNsrService({ cfg, records, deliveries, log, now, send }) {
     deliveries.audit({ action: 'NSR_SUBMITTED', delivery_id: d.id, operator, format, households: d.households.map((h) => h.household_serial), records: recordCount(d), message_id: d.message_id });
     await dispatch(d.id, operator);
     return { status: 201, delivery: summary(deliveries.items[d.id]) };
-  }
-
-  // Duplicate protection: one live delivery per household, and no silent resend of an accepted one.
-  function clashFor(h, resubmit) {
-    for (const d of deliveriesFor(h.household_serial)) {
-      const mine = d.households.find((x) => x.household_serial === h.household_serial);
-      if (ACTIVE.has(d.status)) return { household_serial: h.household_serial, code: 'DELIVERY_IN_PROGRESS', delivery_id: d.id, status: d.status };
-      if (d.status === 'ACCEPTED' && mine.content_hash === h.content_hash) return { household_serial: h.household_serial, code: 'ALREADY_ACCEPTED', delivery_id: d.id, status: d.status };
-      if (d.status === 'ACCEPTED' && !resubmit) return { household_serial: h.household_serial, code: 'ACCEPTED_BEFORE_CHANGED', delivery_id: d.id, status: d.status };
-    }
-    return null;
   }
 
   function newDelivery(built, format, { operator, idempotencyKey, resubmit, origin, source }) {
@@ -165,8 +154,8 @@ function createNsrService({ cfg, records, deliveries, log, now, send }) {
   }
 
   // Automatic send: stores the batches and returns at once; the timer sends them, so closing the page does not
-  // stop them, and a restart picks them up. Anything not ready is skipped and reported. An accepted household
-  // is never resent here, even if it changed: that stays an operator's decision.
+  // stop them, and a restart picks them up. Anything not ready is skipped and reported. A household sent in an
+  // earlier batch is sent again: DataBridge looks at one batch at a time; the NSIPA Registry de-duplicates.
   function queue(body, { operator }) {
     if (!cfg.enabled) throw new NsrError(503, 'NSR_WEBHOOK_DISABLED', 'The NSIPA Registry webhook is disabled (NSR_WEBHOOK_ENABLED=false). Nothing was sent.');
     if (!cfg.autoSend) throw new NsrError(503, 'NSR_AUTO_SEND_DISABLED', 'Automatic sending is off (NSR_WEBHOOK_AUTO_SEND=false). Nothing was queued.');
@@ -180,9 +169,7 @@ function createNsrService({ cfg, records, deliveries, log, now, send }) {
     const ready = [], skipped = [];
     for (const serial of new Set(list)) {
       const h = build(serial, groups);
-      const clash = h.status === 'READY' ? clashFor(h, false) : null;
       if (h.status !== 'READY') skipped.push({ household_serial: serial, codes: h.errors.map((e) => e.code) });
-      else if (clash) skipped.push({ household_serial: serial, codes: [clash.code], delivery_id: clash.delivery_id });
       else if (Buffer.byteLength(JSON.stringify(h.message)) + ENVELOPE_BYTES > cfg.maxBodyBytes) skipped.push({ household_serial: serial, codes: ['BATCH_TOO_LARGE'] });
       else ready.push(h);
     }
@@ -212,7 +199,8 @@ function createNsrService({ cfg, records, deliveries, log, now, send }) {
       d.attempt_count += 1;
       d.status = 'PENDING';
       d.updated_at = new Date(clock()).toISOString();
-      deliveries.save();
+      // Durable before sending (a PostgreSQL store returns a promise; the file store writes at once).
+      await deliveries.save();
       const r = await post(cfg, JSON.stringify(envelopeFor(d)));
       const at = new Date(clock()).toISOString();
       d.attempts.push({ n: d.attempt_count, at, outcome: r.outcome, http_status: r.httpStatus, duration_ms: r.durationMs, error_code: r.errorCode, reason: r.reason });

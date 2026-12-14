@@ -176,7 +176,7 @@ k -n cct-databridge exec deploy/databridge-backend -- tail -n 20 /data/demo-nsr-
 
 ## Frontend 0.7.2: Save to Server
 
-Add Records runs in the browser and never reached the backend, so Send to NSR stayed empty in a deployment with no seeded records. 0.7.2 saves a transfer with **Save to Server**, or on Connect or Refresh in Send to NSR. Only the frontend image changes.
+Data Imports runs in the browser and never reached the backend, so Send to NSR stayed empty in a deployment with no seeded records. 0.7.2 saves a transfer with **Save to Server**, or on Connect or Refresh in Send to NSR. Only the frontend image changes.
 
 ```bash
 docker buildx build --platform linux/amd64 -t shivamrg/cct-databridge-frontend:0.7.2 -f docker/frontend.Dockerfile --push .

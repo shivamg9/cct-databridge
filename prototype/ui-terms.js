@@ -85,8 +85,8 @@
     ['Reconcile', ['RECONCILE']],
   ];
 
-  // Two roles. The keys stay as the engine defines them; only the labels are for people.
-  const ROLE_LABELS = { PLATFORM_ADMIN: 'Platform Admin', INGESTION_OPERATOR: 'Operator' };
+  // Three roles. The keys stay as the engine defines them; only the labels are for people.
+  const ROLE_LABELS = { PLATFORM_ADMIN: 'Platform Admin', INGESTION_OPERATOR: 'Operator', APPROVER: 'Approver' };
   // Verb phrases: used in "Your role cannot …" and the access-control matrix.
   const PERM_LABELS = {
     'source.edit': 'manage sources', 'source.toggle': 'enable or disable sources', 'source.test': 'check connections',
@@ -94,6 +94,7 @@
     'run.retry': 'retry records', 'run.reconcile': 'reconcile transfers', 'error.resolve': 'resolve exceptions',
     'payload.view': 'view source payloads', 'report.download': 'download reports', 'audit.view': 'view the audit log', 'security.view': 'view access control',
     'nsr.preview': 'check households for the NSIPA Registry', 'nsr.submit': 'send households to the NSIPA Registry',
+    'batch.approve': 'approve import batches',
   };
   const AUDIT_ACTIONS = {
     AUTHZ_DENIED: 'Access denied', ERROR_ACKNOWLEDGED: 'Exception reviewed', ROLE_SWITCHED: 'Role changed', RUN_STARTED: 'Transfer started', RUN_START_BLOCKED: 'Transfer blocked',
@@ -101,6 +102,7 @@
     SOURCE_REMOVED: 'Source removed', SOURCE_CONNECTION_TESTED: 'Connection checked',
     MAPPING_PUBLISHED: 'Mapping published', DESTINATION_UPDATED: 'Destination updated', RAW_PAYLOAD_VIEWED: 'Payload viewed', REPORT_DOWNLOADED: 'Report downloaded',
     MATCH_REVIEWED: 'Duplicate reviewed',
+    BATCH_SUBMITTED: 'Sent for approval', BATCH_APPROVED: 'Batch approved', BATCH_RETURNED: 'Batch returned', BATCH_TRANSFERRED: 'Batch transferred', BATCH_APPROVAL_DENIED: 'Approval refused',
   };
   const auditAction = (a) => AUDIT_ACTIONS[a] || sentence(a);
   const OUTCOMES = { SUCCESS: ['Success', 'good'], DENIED: ['Denied', 'crit'], FAILED: ['Failed', 'serious'], BLOCKED: ['Blocked', 'serious'] };
@@ -190,7 +192,6 @@
     S04: ['Invalid formats', 'Bad NIN, phone, date and account values rejected.'],
     S05: ['Source schema changed', 'Stops at schema check; nothing written.'],
     S06: ['Duplicates in file', 'Duplicates held back; formula cell rejected.'],
-    S07: ['Cross-source duplicates', '3 possible duplicates held for review.'],
     S08: ['Authentication failure', 'Source rejects credentials; nothing received.'],
     S09: ['Timeout and rate limit', 'Retried automatically; transfer completes.'],
     S10: ['Temporary write failure', '4 records retry, then succeed.'],
@@ -208,7 +209,7 @@
 
   // ---- Simplified operator UI ------------------------------------------------
   // Four sections. Settings is shown only to SETTINGS_ROLES; regular operators never see it.
-  const NAV = [['home', 'Home'], ['ingest', 'Add Records'], ['runs', 'Transfers'], ['settings', 'Settings']];
+  const NAV = [['home', 'Home'], ['ingest', 'Data Imports'], ['runs', 'Transfers'], ['settings', 'Settings']];
   const SETTINGS_ROLES = ['PLATFORM_ADMIN'];
   const SETTINGS_GROUPS = [
     ['Configuration', [['sources', 'Sources'], ['mapping', 'Field Mapping'], ['destinations', 'Destinations']]],
@@ -224,6 +225,9 @@
     FAILED: ['Failed', 'crit'], BLOCKED: ['Failed', 'crit'], CANCELLED: ['Failed', 'crit'],
   };
   const SIMPLE_STATUSES = ['Completed', 'Processing', 'Needs Attention', 'Failed'];
+  // Import batches before they become transfers.
+  const BATCH_STATUS = { AWAITING_APPROVAL: ['Awaiting approval', 'info'], APPROVED: ['Approved', 'good'], RETURNED: ['Returned for correction', 'warn'] };
+  const BATCH_STATUSES = Object.values(BATCH_STATUS).map(([l]) => l);
   const simpleStatus = (s) => { const [label, tone] = SIMPLE_STATUS[s] || ['Needs Attention', 'warn']; return { label, tone }; };
 
   // ---- Pagination: one rule for every list in the console --------------------
@@ -257,5 +261,5 @@
   }
   const pageLabel = (pg) => `Showing ${pg.total ? pg.from + 1 : 0}-${pg.to} of ${pg.total}`;
 
-  return { PAGE_SIZE, paginate, pageState, pageItems, pageLabel, brand, orgName, NAV, SETTINGS_ROLES, SETTINGS_GROUPS, SETTINGS_PAGES, SIMPLE_STATUS, SIMPLE_STATUSES, simpleStatus, SCENARIO_TEXT, ERROR_MESSAGES, FALLBACK, friendlyError, RUN_STATUS, RUN_STATUS_FILTER, runStatus, RECORD_STATUS, recordStatus, STAGE_LABELS, JOURNEY, ROLE_LABELS, PERM_LABELS, AUDIT_ACTIONS, auditAction, OUTCOMES, TERMS, modeLabel, scrub, plainMessage, hasRawCode, issueText, sentence };
+  return { PAGE_SIZE, paginate, pageState, pageItems, pageLabel, brand, orgName, NAV, SETTINGS_ROLES, SETTINGS_GROUPS, SETTINGS_PAGES, SIMPLE_STATUS, SIMPLE_STATUSES, simpleStatus, BATCH_STATUS, BATCH_STATUSES, SCENARIO_TEXT, ERROR_MESSAGES, FALLBACK, friendlyError, RUN_STATUS, RUN_STATUS_FILTER, runStatus, RECORD_STATUS, recordStatus, STAGE_LABELS, JOURNEY, ROLE_LABELS, PERM_LABELS, AUDIT_ACTIONS, auditAction, OUTCOMES, TERMS, modeLabel, scrub, plainMessage, hasRawCode, issueText, sentence };
 });

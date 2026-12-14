@@ -445,7 +445,7 @@ test('batch submission in both batch shapes, one message, one delivery', async (
   });
 });
 
-test('invalid households, oversized batches and duplicate submissions are refused before anything is sent', async () => {
+test('invalid households and oversized batches are refused before anything is sent; a repeat request is idempotent', async () => {
   await withMock(async (mock) => {
     const store = storeWith(F.household('HH-D-0001', 1), F.household('HH-D-0002', 2, { member: { consent_to_share_data: false } }), F.household('HH-D-0003', 1), F.household('HH-D-0004', 1));
     await withApi({ store, nsr: nsrCfg(mock.base, { maxBatchHouseholds: 2, maxBodyBytes: 1200 }) }, async ({ call, op }) => {
@@ -458,9 +458,11 @@ test('invalid households, oversized batches and duplicate submissions are refuse
 
       const first = await call('POST', '/nsr/submit', { household_serial: 'HH-D-0001', confirm: true }, op);
       assert.equal(first.body.status, 'ACCEPTED');
+      // Sent again from a later batch: DataBridge does not compare with earlier sends; the NSIPA Registry de-duplicates.
       const again = await call('POST', '/nsr/submit', { household_serial: 'HH-D-0001', confirm: true }, op);
-      assert.deepEqual([again.status, again.body.error.details[0].code], [409, 'ALREADY_ACCEPTED']);
-      assert.equal(mock.received.length, 1);
+      assert.deepEqual([again.status, again.body.status], [201, 'ACCEPTED']);
+      assert.notEqual(again.body.id, first.body.id);
+      assert.equal(mock.received.length, 2);
 
       // Idempotency-Key: a repeat returns the same delivery; reuse for other households is refused.
       const k = { ...op, 'Idempotency-Key': 'retry-safe-key-0001' };
@@ -468,20 +470,18 @@ test('invalid households, oversized batches and duplicate submissions are refuse
       const i2 = await call('POST', '/nsr/submit', { household_serial: 'HH-D-0003', confirm: true }, k);
       assert.deepEqual([i1.status, i2.status, i2.body.id], [201, 200, i1.body.id]);
       assert.equal((await call('POST', '/nsr/submit', { household_serial: 'HH-D-0004', confirm: true }, k)).body.error.code, 'IDEMPOTENCY_KEY_REUSED');
-      assert.equal(mock.received.length, 2);
+      assert.equal(mock.received.length, 3);
     });
   });
 });
 
-test('a household that NSR already accepted and has since changed needs an explicit resubmit', async () => {
+test('a household changed after it was sent goes out again with the new values, no resubmit flag needed', async () => {
   await withMock(async (mock) => {
     const store = storeWith(F.household('HH-RS-0001', 1));
     await withApi({ store, nsr: nsrCfg(mock.base) }, async ({ call, op }) => {
       await call('POST', '/nsr/submit', { household_serial: 'HH-RS-0001', confirm: true }, op);
       R.pushRecord(store, { ...F.household('HH-RS-0001', 1)[0], rooms_occupied: 6 }, { mode: 'demo' });
-      const r = await call('POST', '/nsr/submit', { household_serial: 'HH-RS-0001', confirm: true }, op);
-      assert.equal(r.body.error.details[0].code, 'ACCEPTED_BEFORE_CHANGED');
-      const ok = await call('POST', '/nsr/submit', { household_serial: 'HH-RS-0001', confirm: true, resubmit: true }, op);
+      const ok = await call('POST', '/nsr/submit', { household_serial: 'HH-RS-0001', confirm: true }, op);
       assert.equal(ok.body.status, 'ACCEPTED');
       assert.equal(mock.received[1].body.message.num_room, 6);
     });
@@ -560,7 +560,6 @@ test('500, 504, a timeout or a dropped connection are uncertain: no automatic re
       const r = await call('POST', '/nsr/submit', { household_serial: 'HH-UN-0001', confirm: true }, op);
       clock.t += 3600000;
       assert.equal(await server.nsr.tick(), 0, 'never resent by the timer');
-      assert.equal((await call('POST', '/nsr/submit', { household_serial: 'HH-UN-0001', confirm: true }, op)).body.error.details[0].code, 'DELIVERY_IN_PROGRESS');
       assert.equal((await call('POST', `/nsr/deliveries/${r.body.id}/retry`, {}, op)).body.error.code, 'CONFIRMATION_REQUIRED');
       assert.equal((await call('POST', `/nsr/deliveries/${r.body.id}/reconcile`, { outcome: 'ACCEPTED', note: 'short' }, op)).status, 400);
       const rec = await call('POST', `/nsr/deliveries/${r.body.id}/reconcile`, { outcome: 'ACCEPTED', note: 'Found in NSR Household Register on 5 Nov', correlation_id: 'abc123' }, op);
@@ -708,9 +707,11 @@ test('automatic send: off by default; queued at once, sent in the background in 
       for (let i = 0; i < 50 && !list.every((d) => d.status === 'ACCEPTED'); i++) { await new Promise((ok) => setTimeout(ok, 20)); list.splice(0, list.length, ...(await call('GET', '/nsr/deliveries', undefined, std)).body.items); }
       assert.ok(list.every((d) => d.status === 'ACCEPTED' && d.origin === 'auto' && d.source === 'Test source' && d.created_by === 'operator.one' && d.first_attempt_at && d.last_attempt_at));
       assert.equal(list.reduce((n, d) => n + d.record_count, 0), 3);
+      // The same household in a later batch is queued again: the NSIPA Registry de-duplicates, not DataBridge.
       const again = await call('POST', '/nsr/submit/auto', { household_serials: ['HH-AUTO-1'], confirm: true }, op);
-      assert.deepEqual([again.body.queued_households, again.body.skipped[0].codes[0]], [0, 'ALREADY_ACCEPTED'], 'never sent twice');
-      assert.equal(mock.received.length, 2);
+      assert.deepEqual([again.body.queued_households, again.body.skipped.length], [1, 0]);
+      for (let i = 0; i < 50 && mock.received.length < 3; i++) await new Promise((ok) => setTimeout(ok, 20));
+      assert.equal(mock.received.length, 3);
     });
   });
 });

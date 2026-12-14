@@ -2,7 +2,7 @@
 FROM nginx:alpine
 
 COPY docker/nginx.conf /etc/nginx/conf.d/default.conf
-COPY prototype/index.html prototype/app.js prototype/ui-terms.js prototype/engine.js prototype/schema.js /usr/share/nginx/html/
+COPY prototype/index.html prototype/app.js prototype/ui-terms.js prototype/engine.js prototype/schema.js prototype/nsipa-logo.png /usr/share/nginx/html/
 
 EXPOSE 8080
 

@@ -14,7 +14,7 @@ const ROOT = path.join(__dirname, '../prototype');
 const CODE = /\b[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+\b/;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-const ACCOUNTS = { INGESTION_OPERATOR: ['operator@databridge.com', 'Operator@123'], PLATFORM_ADMIN: ['admin@databridge.com', 'Admin@123'] };
+const ACCOUNTS = { INGESTION_OPERATOR: ['operator@databridge.com', 'Operator@123'], APPROVER: ['approver@databridge.com', 'Approver@123'], PLATFORM_ADMIN: ['admin@databridge.com', 'Admin@123'] };
 
 // Boots the console and signs in as the Operator (opts.signedOut leaves it on the sign-in screen).
 function boot(opts) {
@@ -42,27 +42,45 @@ function boot(opts) {
   const button = (label) => $$('main button').find((b) => b.textContent.trim().startsWith(label));
   const failed = () => /failed to render/.test(text());
   async function until(fn, ms) { const end = Date.now() + (ms || 15000); while (Date.now() < end) { if (fn()) return; await sleep(100); } assert.fail('timed out'); }
+  // Sends the reviewed batch for approval, approves it as the Approver, then opens it again as the Operator.
+  function approveAndOpen() {
+    click('[data-act="wiz-start"]');
+    const id = $('[data-act="batch-report"]').dataset.arg;
+    role('APPROVER');
+    click('[data-act="approval-all"]');
+    click(`[data-act="batch"][data-arg="${id}"]`);
+    click('[data-act="batch-approve"]');
+    role('INGESTION_OPERATOR');
+    click('[data-act="nav"][data-arg="runs"]');
+    click(`[data-act="batch"][data-arg="${id}"]`);
+    return id;
+  }
+  // The whole maker-checker path, ending with the transfer running on Data Imports.
+  const transfer = () => { approveAndOpen(); click('[data-act="batch-transfer"]'); };
   if (!(opts && opts.signedOut)) signIn(...ACCOUNTS.INGESTION_OPERATOR);
-  return { w, d, $, $$, click, role, signIn, signOut, text, nav, button, failed, until, errors };
+  return { w, d, $, $$, click, role, signIn, signOut, text, nav, button, failed, until, errors, approveAndOpen, transfer };
 }
 
 test('operators see four plain sections at most, and no Settings', { skip }, () => {
   const u = boot();
-  assert.deepEqual(u.nav(), ['Home', 'Add Records', 'Transfers'], 'opens as Operator');
+  assert.deepEqual(u.nav(), ['Home', 'Data Imports', 'Transfers'], 'opens as Operator');
   assert.equal(u.$('h1').textContent, 'Home');
   assert.deepEqual(u.$$('.kpis-3 .kpi .k').map((k) => k.textContent), ['Records received', 'Records transferred', 'Needs Attention']);
   assert.match(u.text(), /need(s)? attention\./, 'Home shows a plain attention alert');
-  assert.ok(u.button('Add Records'), 'one clear primary action');
+  assert.ok(u.button('Data Imports'), 'one clear primary action');
   assert.doesNotMatch(u.text(), CODE, 'no raw codes on Home');
   // Asking for an admin page directly still lands on Home.
   u.d.body.insertAdjacentHTML('beforeend', '<button id="sneak" data-act="nav" data-arg="sources"></button>');
   u.click('#sneak');
   assert.equal(u.$('h1').textContent, 'Home');
   u.role('PLATFORM_ADMIN');
-  assert.deepEqual(u.nav(), ['Home', 'Add Records', 'Transfers', 'Settings']);
+  assert.deepEqual(u.nav(), ['Home', 'Data Imports', 'Transfers', 'Settings']);
+  u.role('APPROVER');
+  assert.deepEqual(u.nav(), ['Home', 'Transfers'], 'the Approver reviews batches and imports nothing');
+  assert.ok(!u.button('Data Imports'));
   u.role('INGESTION_OPERATOR');
   assert.ok(!u.nav().includes('Settings'), 'signing back in as the Operator hides Settings again');
-  assert.ok(!u.button('Add Records').disabled, 'the Operator can start transfers');
+  assert.ok(!u.button('Data Imports').disabled, 'the Operator can start transfers');
   assert.deepEqual(u.errors, []);
 });
 
@@ -75,7 +93,8 @@ test('a file transfer takes three steps: source, upload, review and submit', { s
   u.click('[data-act="wiz-sample"][data-arg="good"]');
   assert.match(u.$('.step-chip[aria-current="step"]').textContent, /Review and Submit/, 'checks run automatically');
   assert.match(u.text(), /20 records checked\. 20 valid\./);
-  u.click(u.button('Submit 20 Records'));
+  assert.ok(u.button('Send 20 Records for Approval'));
+  u.transfer();
   await u.until(() => /Transfer (completed|processing)/.test(u.text()));
   assert.match(u.text(), /20 records transferred\./);
   assert.ok(u.button('Done'));
@@ -99,7 +118,9 @@ test('records needing correction are summarised, and submitting the rest needs a
   assert.match(u.text(), /Duplicate in file/);
   const ack = u.$('#wiz-ack'); ack.checked = true; ack.dispatchEvent(new u.w.Event('change', { bubbles: true }));
   assert.ok(!u.$('[data-act="wiz-start"]').disabled);
-  u.click('[data-act="wiz-start"]');
+  u.approveAndOpen();
+  assert.match(u.text(), /Excluded/, 'the excluded rows stay visible on the batch');
+  u.click('[data-act="batch-transfer"]');
   await u.until(() => /Transfer (completed|needs attention|processing)/.test(u.text()));
   assert.ok(u.button('View Issues') || u.button('View Details'));
 });
@@ -131,9 +152,10 @@ test('an API source offers Upload or Receive, then reviews before submit', { ski
 test('Transfers combines history and attention with four plain statuses', { skip }, () => {
   const u = boot();
   u.click('[data-act="nav"][data-arg="runs"]');
-  const heads = u.$$('main thead th').map((t) => t.textContent.trim());
-  assert.deepEqual(heads, ['Date', 'Source', 'Records', 'Status', '']);
-  const statuses = new Set(u.$$('main tbody .pill').map((p) => p.textContent.trim()));
+  assert.equal(u.$('h1').textContent, 'Transfer history');
+  assert.deepEqual(u.$$('main .chips button').map((b) => b.firstChild.textContent.trim()), ['All batches', 'Awaiting approval', 'Needs attention', 'Sent to NSIPA Registry']);
+  assert.ok(u.$$('main .batch').length > 0, 'one card per batch');
+  const statuses = new Set(u.$$('main .batch .pill').map((p) => p.textContent.trim()));
   for (const s of statuses) assert.ok(['Completed', 'Processing', 'Needs Attention', 'Failed'].includes(s), s);
   u.click('[data-act="tview"][data-arg="attention"]');
   assert.ok(u.$$('main [data-act="grp-toggle"]').length > 0, 'issues are listed');
@@ -255,7 +277,7 @@ test('after a transfer, Save to Server pushes each record, then Sent to NSIPA Re
   await u.until(() => u.$('[data-act="wiz-start"]'));
   const ack = u.$('#wiz-ack');
   if (ack) { ack.checked = true; ack.dispatchEvent(new u.w.Event('change', { bubbles: true })); }
-  u.click('[data-act="wiz-start"]');
+  u.transfer();
   await u.until(() => u.$('[data-act="wiz-save"]'), 30000);
   assert.ok(u.$('[data-act="wiz-save"]').disabled, 'needs the API key');
   const key = u.$('#wiz-api-key'); key.value = 'wrong-key'; key.dispatchEvent(new u.w.Event('input', { bubbles: true }));
@@ -293,7 +315,7 @@ test('leaving a finished transfer without saving does not lose it: Connect on Se
   await u.until(() => u.$('[data-act="wiz-start"]'));
   const ack = u.$('#wiz-ack');
   if (ack) { ack.checked = true; ack.dispatchEvent(new u.w.Event('change', { bubbles: true })); }
-  u.click('[data-act="wiz-start"]');
+  u.transfer();
   await u.until(() => u.$('[data-act="wiz-save"]'), 30000);
   u.click('[data-act="wiz-done"]');
   assert.equal(pushed.length, 0, 'nothing is saved without a key');
@@ -315,7 +337,7 @@ test('leaving a finished transfer without saving does not lose it: Connect on Se
   assert.deepEqual(u.errors, []);
 });
 
-test('with the keys entered on the review step, submitting saves and queues the transfer, and Send History records it', { skip }, async () => {
+test('with the keys entered on the approved batch, transferring saves and queues it, and Send History records it', { skip }, async () => {
   const u = boot();
   const calls = [];
   const reply = (status, body) => ({ ok: status < 400, status, json: async () => body });
@@ -334,15 +356,17 @@ test('with the keys entered on the review step, submitting saves and queues the 
   u.click('[data-act="wiz-source"][data-arg="SRC-LGA-UPLOAD"]');
   u.click(u.$('[data-act="wiz-sample"]'));
   await u.until(() => u.$('[data-act="wiz-start"]'));
+  assert.ok(!u.$('#wiz-send-key'), 'keys are asked for at transfer, after approval');
+  const ack = u.$('#wiz-ack');
+  if (ack) { ack.checked = true; ack.dispatchEvent(new u.w.Event('change', { bubbles: true })); }
+  u.approveAndOpen();
   type('#wiz-send-key', 'standard-key-ui');
   await sleep(150);
   type('#wiz-send-submit-key', 'submit-key-ui');
   await sleep(150);
   type('#wiz-send-operator', 'operator.ui');
   await sleep(150);
-  const ack = u.$('#wiz-ack');
-  if (ack) { ack.checked = true; ack.dispatchEvent(new u.w.Event('change', { bubbles: true })); }
-  u.click('[data-act="wiz-start"]');
+  u.click('[data-act="batch-transfer"]');
   await u.until(() => /queued for the NSIPA Registry/.test(u.text()), 30000);
   const records = calls.filter((c) => c.url === '/api/v1/records');
   const auto = calls.find((c) => c.url.endsWith('/submit/auto'));
@@ -410,7 +434,7 @@ test('the pager moves between pages, keeps its place, and returns to page 1 when
   u.click('[data-act="nav"][data-arg="runs"]');
   const info = () => (u.$('main .pager-info') || { textContent: '' }).textContent;
   const pageBtn = (label) => u.$$('main .pager button').find((b) => b.textContent.trim() === label);
-  const firstDate = () => u.$('main table.t tbody td').textContent;
+  const firstDate = () => u.$('main .batch').textContent;
   assert.equal(info(), 'Showing 1-8 of 17');
   assert.equal(u.$('main .pager [aria-current="page"]').textContent.trim(), '1');
   assert.ok(pageBtn('Prev').disabled);
@@ -420,7 +444,7 @@ test('the pager moves between pages, keeps its place, and returns to page 1 when
   u.click(pageBtn('3'));
   assert.equal(info(), 'Showing 17-17 of 17');
   assert.ok(pageBtn('Next').disabled);
-  assert.equal(u.$$('main table.t tbody tr').length, 1);
+  assert.equal(u.$$('main .batch').length, 1);
   u.click('[data-act="nav"][data-arg="home"]');
   u.click('[data-act="nav"][data-arg="runs"]');
   assert.equal(info(), 'Showing 17-17 of 17', 'the list keeps its page');
@@ -506,7 +530,7 @@ test('wording: NSIPA Registry, Sample Files, NASSCO National Social Registry fir
   assert.deepEqual(u.errors, []);
 });
 
-test('sign in: welcome on the left, email and password on the right; two mock accounts decide what is shown', { skip }, () => {
+test('sign in: welcome on the left, email and password on the right; three mock accounts decide what is shown', { skip }, () => {
   const u = boot({ signedOut: true });
   assert.ok(u.$('.login'), 'opens on the sign-in screen');
   assert.match(u.$('.login-welcome').textContent, /Welcome to DataBridge/);
@@ -526,18 +550,20 @@ test('sign in: welcome on the left, email and password on the right; two mock ac
   u.click('[data-act="pw-toggle"]');
   assert.equal(u.$('#login-password').type, 'password');
   u.signIn('Operator@DataBridge.com ', 'Operator@123');
-  assert.deepEqual(u.nav(), ['Home', 'Add Records', 'Transfers'], 'Operator: no Settings');
+  assert.deepEqual(u.nav(), ['Home', 'Data Imports', 'Transfers'], 'Operator: no Settings');
   assert.equal(u.$('.who-name').textContent, 'Operator');
   assert.equal(u.$('.who').textContent.match(/Operator/g).length, 1, 'the name is shown once');
   assert.equal(u.$$('.who .avatar svg').length, 1, 'one profile icon');
   assert.equal(u.w.sessionStorage.getItem('databridge.user'), 'operator@databridge.com', 'the session holds the email only');
-  assert.doesNotMatch(JSON.stringify({ ...u.w.sessionStorage }) + JSON.stringify({ ...u.w.localStorage }), /Operator@123|Admin@123/, 'no password is stored');
+  assert.doesNotMatch(JSON.stringify({ ...u.w.sessionStorage }) + JSON.stringify({ ...u.w.localStorage }), /Operator@123|Approver@123|Admin@123/, 'no password is stored');
   u.signOut();
   assert.ok(u.$('.login'), 'Log out returns to the sign-in screen');
   assert.equal(u.w.sessionStorage.getItem('databridge.user'), null);
   u.signIn('admin@databridge.com', 'Admin@123');
-  assert.deepEqual(u.nav(), ['Home', 'Add Records', 'Transfers', 'Settings'], 'Admin: Settings');
-  assert.equal(u.$('.rail-role').textContent.trim(), 'Signed in asAdmin');
+  assert.deepEqual(u.nav(), ['Home', 'Data Imports', 'Transfers', 'Settings'], 'Admin: Settings');
+  assert.equal(u.$('.who-name').textContent.trim(), 'Admin');
+  assert.equal(u.$('.appbar .brand-logo').getAttribute('src'), 'nsipa-logo.png', 'the NSIPA logo is in the header');
+  assert.deepEqual(u.$$('.foot-links button').map((b) => b.textContent.trim()), ['Home', 'Data Imports', 'Transfers', 'Settings'], 'the footer links the same sections');
   assert.equal(u.$('.who').textContent.match(/Admin/g).length, 1, 'Admin is shown once');
   u.click('[data-act="nav"][data-arg="settings"]');
   assert.equal(u.$('h1').textContent, 'Settings');
@@ -547,7 +573,7 @@ test('sign in: welcome on the left, email and password on the right; two mock ac
   assert.deepEqual(u.errors, []);
 });
 
-test('one registry (NSIPA Registry), two roles, API-only connection checks and a short Add source form', { skip }, () => {
+test('one registry (NSIPA Registry), three roles, API-only connection checks and a short Add source form', { skip }, () => {
   const u = boot();
   u.role('PLATFORM_ADMIN');
   const settings = ['sources', 'mapping', 'destinations', 'audit', 'security', 'recon', 'errors', 'quality', 'lineage', 'architecture'];
@@ -562,9 +588,9 @@ test('one registry (NSIPA Registry), two roles, API-only connection checks and a
   // Destinations: a single NSIPA Registry card.
   open('destinations');
   assert.deepEqual(u.$$('main .panel h3').map((h) => h.textContent.trim()).filter((x) => /Registry/.test(x)), ['NSIPA Registry']);
-  // Access control: Platform Admin and Operator only.
+  // Access control: Platform Admin, Operator and Approver.
   open('security');
-  assert.deepEqual([...u.$$('main table')[0].querySelectorAll('thead th')].map((th) => th.textContent.trim()).slice(1), ['Platform Admin', 'Operator']);
+  assert.deepEqual([...u.$$('main table')[0].querySelectorAll('thead th')].map((th) => th.textContent.trim()).slice(1), ['Platform Admin', 'Operator', 'Approver']);
   // Sources: Check connection only for API sources; no New transfer on the list.
   open('sources');
   assert.doesNotMatch(u.$('main').textContent, /New transfer/i, 'no New transfer on Sources');
@@ -588,5 +614,83 @@ test('one registry (NSIPA Registry), two roles, API-only connection checks and a
   u.click('[data-act="source-save"]');
   assert.ok(!u.$('.modal'), 'saved');
   assert.ok(u.$('main [data-act="source"][data-arg="SRC-KADUNA-STATE-REGISTRY"]'), 'ID made from the name');
+  assert.deepEqual(u.errors, []);
+});
+
+test('approval: the operator sends a batch, the approver approves or returns it, and only an approved batch is transferred', { skip }, async () => {
+  const u = boot();
+  const runsBefore = () => Number(/of (\d+)$/.exec(u.$('main .pager-info').textContent)[1]);
+  u.click('[data-act="nav"][data-arg="runs"]');
+  const before = runsBefore();
+  // Operator: validate and send for approval. Nothing is written.
+  u.click('[data-act="nav"][data-arg="ingest"]');
+  u.click('[data-act="wiz-source"][data-arg="SRC-LGA-UPLOAD"]');
+  u.click('[data-act="wiz-sample"][data-arg="duplicates"]');
+  const ack = u.$('#wiz-ack'); ack.checked = true; ack.dispatchEvent(new u.w.Event('change', { bubbles: true }));
+  u.click('[data-act="wiz-start"]');
+  assert.match(u.text(), /Awaiting approval/);
+  assert.match(u.text(), /Nothing is transferred until an approver approves this batch\./);
+  assert.ok(!u.$('[data-act="batch-approve"]') && !u.$('[data-act="batch-transfer"]'), 'the operator cannot approve or transfer yet');
+  assert.match(u.text(), /Rows uploaded/);
+  assert.match(u.text(), /Passed import checks/);
+  assert.match(u.text(), /Reconcile records/);
+  const id = u.$('[data-act="batch-report"]').dataset.arg;
+  u.click('[data-act="nav"][data-arg="runs"]');
+  assert.equal(runsBefore(), before + 1, 'the batch is listed in Transfer history');
+  u.click('[data-act="tview"][data-arg="approval"]');
+  assert.ok(u.$(`[data-act="batch"][data-arg="${id}"]`), 'and under Awaiting approval');
+  // Approver: returning needs a reason.
+  u.role('APPROVER');
+  assert.match(u.text(), /1 batch is awaiting approval\./);
+  u.click('[data-act="approval-all"]');
+  u.click(`[data-act="batch"][data-arg="${id}"]`);
+  assert.equal(u.$('h1').textContent, 'Data Imports');
+  // The approver sees every row the operator sent: source values beside the mapped registry fields.
+  const rows = () => u.$$('main details.rec-row');
+  assert.equal(rows().length, 8, 'one row per record, paged');
+  const first = rows()[0];
+  first.open = true; first.dispatchEvent(new u.w.Event('toggle'));
+  assert.deepEqual([...first.querySelectorAll('thead th')].map((t) => t.textContent), ['Source column', 'Source value', 'NSIPA Registry field', 'Mapped value']);
+  assert.ok(first.querySelectorAll('tbody tr').length > 3, 'the row shows its values');
+  const only = u.$('#batch-issues-only'); only.checked = true; only.dispatchEvent(new u.w.Event('change', { bubbles: true }));
+  assert.ok(rows().length > 0 && rows().every((d) => !/Passed/.test(d.querySelector('summary').textContent)), 'issues and exclusions only');
+  assert.ok(u.$('[data-act="batch-return"]').disabled, 'a reason is needed to return a batch');
+  const reason = u.$('#batch-reason'); reason.value = 'Row 3 repeats a reference.'; reason.dispatchEvent(new u.w.Event('input', { bubbles: true }));
+  await u.until(() => !u.$('[data-act="batch-return"]').disabled);
+  u.click('[data-act="batch-return"]');
+  assert.match(u.text(), /Returned for correction/);
+  assert.match(u.text(), /Row 3 repeats a reference\./);
+  assert.match(u.text(), /Batch returned/, 'the history shows the decision');
+  // Operator: a returned batch cannot be transferred, and shows under Needs attention.
+  u.role('INGESTION_OPERATOR');
+  u.click('[data-act="nav"][data-arg="runs"]');
+  u.click('[data-act="tview"][data-arg="attention"]');
+  u.click(`[data-act="batch"][data-arg="${id}"]`);
+  assert.ok(!u.$('[data-act="batch-transfer"]'));
+  // A new batch, approved this time, then transferred by the operator.
+  u.click('[data-act="nav"][data-arg="ingest"]');
+  u.click('[data-act="wiz-source"][data-arg="SRC-LGA-UPLOAD"]');
+  u.click('[data-act="wiz-sample"][data-arg="good"]');
+  u.transfer();
+  await u.until(() => /Transfer (completed|processing)/.test(u.text()));
+  assert.match(u.text(), /20 records transferred\./);
+  u.click(u.button('Done'));
+  u.click('[data-act="nav"][data-arg="runs"]');
+  const card = u.$$('main .batch').find((b) => /· batch BAT-/.test(b.textContent));
+  assert.ok(card, 'the transfer names its batch');
+  u.click(card);
+  assert.ok(u.$('.crumbs [data-act="batch"]'), 'the transfer links back to its batch');
+  assert.deepEqual(u.errors, []);
+});
+
+test('approval: the person who sent a batch cannot approve it', { skip }, () => {
+  const u = boot();
+  u.role('PLATFORM_ADMIN');
+  u.click('[data-act="nav"][data-arg="ingest"]');
+  u.click('[data-act="wiz-source"][data-arg="SRC-LGA-UPLOAD"]');
+  u.click('[data-act="wiz-sample"][data-arg="good"]');
+  u.click('[data-act="wiz-start"]');
+  assert.match(u.text(), /You sent this batch\.\s*Another person must approve it\./);
+  assert.ok(!u.$('[data-act="batch-approve"]'));
   assert.deepEqual(u.errors, []);
 });
