@@ -4,6 +4,8 @@
 // validation on the server before they are saved, so the browser cannot skip a rule.
 'use strict';
 const crypto = require('node:crypto');
+const { Readable } = require('node:stream');
+const { pipeline: streamPipeline } = require('node:stream/promises');
 const SCHEMA = require('../prototype/schema.js');
 const DB = require('../prototype/engine.js');
 const { checkPassword } = require('./db.js');
@@ -96,7 +98,7 @@ function createConsole({ db, log, settings, nsrCfg, pipeline }) {
     validation_ref: r.validation_ref, sim: r.sim || {}, status: r.status,
     counts: { received: r.rows_uploaded, passed: r.rows_passed, issues: r.rows_with_issues, excluded: r.rows_excluded },
     submitted_by: r.submitted_by, submitted_at: iso(r.submitted_at), decided_by: r.decided_by, decided_at: iso(r.decided_at), decision_reason: r.decision_reason || '',
-    reject_route: r.reject_route, stop_reason: r.stop_reason, parent_batch_id: r.parent_batch_id, origin: r.origin, stage_counts: r.stage_counts,
+    rule_version: r.rule_version, batch_hash: r.batch_hash, reject_route: r.reject_route, stop_reason: r.stop_reason, parent_batch_id: r.parent_batch_id, origin: r.origin, stage_counts: r.stage_counts,
     transfer_ref: r.transfer_ref, transferred_by: r.transferred_by, transferred_at: iso(r.transferred_at), transfer_result: r.transfer_result,
   });
   const actor = (s) => ({ actor: s.email, role: s.role, origin: 'console' });
@@ -132,13 +134,13 @@ function createConsole({ db, log, settings, nsrCfg, pipeline }) {
 
   async function detail(s, id) {
     if (!['run.start', 'batch.approve', 'report.download'].some((p) => can(s.role, p))) need(s, 'batch.approve');
-    const b = meta(await batchRow(db.q, id));
-    const [rows, map, hist] = await Promise.all([
-      pipeline.review.sample(id),
+    const row = await batchRow(db.q, id), b = meta(row);
+    const [view, map, hist] = await Promise.all([
+      pipeline.review.view(row),
       db.q('SELECT rows FROM mapping_version WHERE source_id = $1 AND version = $2', [b.source_id, b.mapping_version]),
       db.listAudit({ target: id }),
     ]);
-    return { ...b, rows, mapping_rows: map.rows[0] ? map.rows[0].rows : [], history: hist };
+    return { ...b, ...view, mapping_rows: map.rows[0] ? map.rows[0].rows : [], history: hist };
   }
 
   // Approve or reject (RETURN is the earlier name for a rejection with bad values). Maker-checker and the state
@@ -158,8 +160,46 @@ function createConsole({ db, log, settings, nsrCfg, pipeline }) {
         await db.audit({ actor: s.email, role: s.role, action: 'BATCH_APPROVAL_DENIED', target: id, outcome: 'DENIED', detail: 'The person who sent a batch cannot approve it' });
         throw new ConsoleError(403, 'SAME_PERSON', 'You sent this batch. Another person must approve it.');
       }
+      const why = route ? null : await pipeline.review.blocker(t, r);
+      if (why) {
+        await db.audit({ ...actor(s), action: 'BATCH_APPROVAL_DENIED', target: id, outcome: 'DENIED', detail: why.message });
+        throw why;
+      }
       return meta(await transition(db, t, id, route ? 'REJECTED' : 'APPROVED', actor(s), { set: { decision_reason: reason || null, reject_route: route }, detail: reason }));
     });
+  }
+
+  // Held as suspicious: the source has confirmed the updates, so the batch goes back to the approver.
+  async function confirmUpdates(s, id, b) {
+    need(s, 'run.start');
+    const note = String((b && b.note) || '').trim().slice(0, 500);
+    if (!note) throw new ConsoleError(422, 'REASON_REQUIRED', 'Enter who confirmed the updates at the source, and when.');
+    return db.tx(async (t) => meta(await transition(db, t, id, 'PENDING_APPROVAL', actor(s), { detail: `The source confirmed the updates: ${note}` })));
+  }
+  async function resolveDuplicate(s, id, b) {
+    need(s, 'batch.approve');
+    await pipeline.review.resolve(id, b && b.row_no, b && b.resolution, actor(s));
+    return detail(s, id);
+  }
+  // Staged rows page by page. Masked, unless a role with payload.view gives a reason; that is audited first.
+  async function stagedRows(s, id, q) {
+    if (!['run.start', 'batch.approve'].some((p) => can(s.role, p))) need(s, 'batch.approve');
+    await batchRow(db.q, id);
+    const full = q.view === 'full';
+    if (full) {
+      need(s, 'payload.view');
+      const reason = String(q.reason || '').trim().slice(0, 300);
+      if (!reason) throw new ConsoleError(422, 'REASON_REQUIRED', 'Enter the reason for opening unmasked rows.');
+      await db.audit({ ...actor(s), action: 'RAW_PAYLOAD_VIEWED', target: id, detail: `Staged rows, page ${Number(q.page) || 1}: ${reason}` });
+    }
+    return pipeline.review.rows(id, q, full);
+  }
+  // Held households as received, for the operator who corrects them at the source. Audited.
+  async function rejects(s, id) {
+    need(s, 'run.start');
+    const b = await batchRow(db.q, id);
+    await db.audit({ ...actor(s), action: 'REJECTS_DOWNLOADED', target: id, detail: 'Held households, as received' });
+    return { download: pipeline.review.rejectsCsv(b), name: `${id}-rejects.csv` };
   }
 
   // The operator starts the transfer of an approved batch. Refused if the mapping changed after approval.
@@ -235,9 +275,18 @@ function createConsole({ db, log, settings, nsrCfg, pipeline }) {
     ['POST', /^\/batches$/, true, (s, b) => submit(s, b)],
     ['GET', /^\/batches\/(BAT-[0-9]{8}-[0-9]{4,10})$/, true, (s, b, p) => detail(s, p[0])],
     ['POST', /^\/batches\/(BAT-[0-9]{8}-[0-9]{4,10})\/decision$/, true, (s, b, p) => decide(s, p[0], b)],
+    ['POST', /^\/batches\/(BAT-[0-9]{8}-[0-9]{4,10})\/confirm$/, true, (s, b, p) => confirmUpdates(s, p[0], b)],
+    ['POST', /^\/batches\/(BAT-[0-9]{8}-[0-9]{4,10})\/duplicates$/, true, (s, b, p) => resolveDuplicate(s, p[0], b)],
+    ['GET', /^\/batches\/(BAT-[0-9]{8}-[0-9]{4,10})\/rows$/, true, (s, b, p, q) => stagedRows(s, p[0], q)],
+    ['GET', /^\/batches\/(BAT-[0-9]{8}-[0-9]{4,10})\/rejects$/, true, (s, b, p) => rejects(s, p[0])],
     ['POST', /^\/batches\/(BAT-[0-9]{8}-[0-9]{4,10})\/transfer$/, true, (s, b, p) => transfer(s, p[0], b)],
     ['POST', /^\/batches\/(BAT-[0-9]{8}-[0-9]{4,10})\/result$/, true, (s, b, p) => result(s, p[0], b)],
   ];
+
+  async function sendFile(res, { download, name }) {
+    res.writeHead(200, { 'Content-Type': 'text/csv; charset=utf-8', 'Content-Disposition': `attachment; filename="${name}"`, 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
+    await streamPipeline(Readable.from(download), res);
+  }
 
   // send(res, status, body) and fail(res, status, code, message) come from api.js; readJson(req, res, done, limit).
   function handle(req, res, url, { send, fail, readJson }) {
@@ -249,7 +298,8 @@ function createConsole({ db, log, settings, nsrCfg, pipeline }) {
       Promise.resolve().then(() => {
         const s = auth ? session(req) : null;
         return fn(s, body, sub.match(re).slice(1), Object.fromEntries(url.searchParams), req);
-      }).then((out) => send(res, 200, out)).catch((e) => {
+      }).then((out) => (out && out.download ? sendFile(res, out) : send(res, 200, out))).catch((e) => {
+        if (res.headersSent) { (log || console.error)(`${res.traceId} download stopped: ${e.message}`); return res.destroy(); } // a broken file, never a short one that looks complete
         if (e instanceof ConsoleError || e instanceof TransitionError || e instanceof EtlError) { req.resume(); return fail(res, e.status, e.code, e.message); }
         (log || console.error)(`${res.traceId} console error: ${e.stack || e.message}`);
         return fail(res, 500, 'INTERNAL_ERROR', 'Unexpected error; quote the trace ID when reporting it');
