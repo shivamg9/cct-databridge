@@ -60,6 +60,8 @@ Two containers on one Compose network, and PostgreSQL:
 | `backend` | `node:22-alpine` | `node server/api.js --seed-demo`, demo mode | Compose network only; no host port |
 | PostgreSQL | your local server (or `docker-compose.postgres.yml`) | Configuration, import batches, users, outbox, deliveries, audit log | `DATABASE_URL_DOCKER` in `.env` |
 
+**How it works.** The server pipeline, its database, batches, scaling and a flow diagram: [docs/architecture/etl-technical-architecture.md](docs/architecture/etl-technical-architecture.md).
+
 **What is saved.** With a database, everything is in PostgreSQL ([server/db/migrations/](server/db/migrations/)), in five schemas: `control` (batches, events, settings, users, sources, mappings, messages, audit log), `landing` (rows as received, write-once), `staging` (checked households), `rejects` (held households with the reasons) and `loaded` (every record version sent, permanent). Uploaded files are kept in the file store (`/data/files`). Personal values are encrypted when `DATABRIDGE_PII_KEY` is set.
 
 **Duplicates.** The same file is not taken twice, even renamed. People are compared by NIN inside the file, with everybody already loaded or approved, and with other waiting batches (a warning). People without a NIN are compared by name, birth date and LGA, and a person decides.
