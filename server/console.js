@@ -11,6 +11,7 @@ const DB = require('../prototype/engine.js');
 const { checkPassword } = require('./db.js');
 const { transition, TransitionError } = require('./etl/statuses.js');
 const { EtlError } = require('./etl/errors.js');
+const { NsrError } = require('./integrations/nsr/delivery-service.js');
 const { describeConfig } = require('./integrations/nsr/config.js');
 
 const SESSION_IDLE_MS = 8 * 3600 * 1000;
@@ -98,7 +99,7 @@ function createConsole({ db, log, settings, nsrCfg, pipeline }) {
     validation_ref: r.validation_ref, sim: r.sim || {}, status: r.status,
     counts: { received: r.rows_uploaded, passed: r.rows_passed, issues: r.rows_with_issues, excluded: r.rows_excluded },
     submitted_by: r.submitted_by, submitted_at: iso(r.submitted_at), decided_by: r.decided_by, decided_at: iso(r.decided_at), decision_reason: r.decision_reason || '',
-    rule_version: r.rule_version, batch_hash: r.batch_hash, reject_route: r.reject_route, stop_reason: r.stop_reason, parent_batch_id: r.parent_batch_id, origin: r.origin, stage_counts: r.stage_counts,
+    rule_version: r.rule_version, batch_hash: r.batch_hash, reject_route: r.reject_route, stop_reason: r.stop_reason, report: r.report, parent_batch_id: r.parent_batch_id, origin: r.origin, stage_counts: r.stage_counts,
     transfer_ref: r.transfer_ref, transferred_by: r.transferred_by, transferred_at: iso(r.transferred_at), transfer_result: r.transfer_result,
   });
   const actor = (s) => ({ actor: s.email, role: s.role, origin: 'console' });
@@ -135,12 +136,13 @@ function createConsole({ db, log, settings, nsrCfg, pipeline }) {
   async function detail(s, id) {
     if (!['run.start', 'batch.approve', 'report.download'].some((p) => can(s.role, p))) need(s, 'batch.approve');
     const row = await batchRow(db.q, id), b = meta(row);
-    const [view, map, hist] = await Promise.all([
+    const [view, load, map, hist] = await Promise.all([
       pipeline.review.view(row),
+      pipeline.loader.view(row),
       db.q('SELECT rows FROM mapping_version WHERE source_id = $1 AND version = $2', [b.source_id, b.mapping_version]),
       db.listAudit({ target: id }),
     ]);
-    return { ...b, ...view, mapping_rows: map.rows[0] ? map.rows[0].rows : [], history: hist };
+    return { ...b, ...view, load, mapping_rows: map.rows[0] ? map.rows[0].rows : [], history: hist };
   }
 
   // Approve or reject (RETURN is the earlier name for a rejection with bad values). Maker-checker and the state
@@ -165,8 +167,10 @@ function createConsole({ db, log, settings, nsrCfg, pipeline }) {
         await db.audit({ ...actor(s), action: 'BATCH_APPROVAL_DENIED', target: id, outcome: 'DENIED', detail: why.message });
         throw why;
       }
-      return meta(await transition(db, t, id, route ? 'REJECTED' : 'APPROVED', actor(s), { set: { decision_reason: reason || null, reject_route: route }, detail: reason }));
-    });
+      const done = await transition(db, t, id, route ? 'REJECTED' : 'APPROVED', actor(s), { set: { decision_reason: reason || null, reject_route: route }, detail: reason });
+      if (!route) await pipeline.loader.approved(t, id); // Load starts by itself
+      return meta(done);
+    }).then((m) => { pipeline.jobs.kick(); return m; });
   }
 
   // Held as suspicious: the source has confirmed the updates, so the batch goes back to the approver.
@@ -202,34 +206,29 @@ function createConsole({ db, log, settings, nsrCfg, pipeline }) {
     return { download: pipeline.review.rejectsCsv(b), name: `${id}-rejects.csv` };
   }
 
-  // The operator starts the transfer of an approved batch. Refused if the mapping changed after approval.
-  async function transfer(s, id, b) {
-    need(s, 'run.start');
-    const ref = String((b && b.transfer_ref) || '').slice(0, 80) || null;
-    return db.tx(async (t) => {
-      const r = await batchRow(t, id, true);
-      if (r.status !== 'APPROVED') throw new ConsoleError(409, 'NOT_APPROVED', 'Only an approved batch can be transferred.');
-      const src = (await t('SELECT enabled, removed FROM source WHERE id = $1', [r.source_id])).rows[0];
-      if (!src || !src.enabled || src.removed) throw new ConsoleError(422, 'SOURCE_UNAVAILABLE', 'This source is disabled or removed.');
-      if ((await currentMapping(t, r.source_id)) !== r.mapping_version) throw new ConsoleError(409, 'MAPPING_CHANGED', 'The field mapping changed after approval. Import the file again.');
-      return meta(await transition(db, t, id, 'LOADING', actor(s), { set: { transfer_ref: ref, transferred_by: s.email, transferred_at: new Date() }, detail: ref ? `Transfer ${ref}` : '' }));
-    });
+  // Households the re-check before Load took out: the approver sends or rejects each one.
+  async function review(s, id, b) {
+    need(s, 'batch.approve');
+    await pipeline.loader.review(id, b && b.decisions, b && b.reason, actor(s));
+    return detail(s, id);
   }
-  async function result(s, id, b) {
-    need(s, 'run.start');
-    const x = (b && b.result) || {};
-    const res = { status: String(x.status || '').slice(0, 40), label: String(x.label || '').slice(0, 60), received: Number(x.received) || 0, written: Number(x.written) || 0, exceptions: Number(x.exceptions) || 0, pending: Number(x.pending) || 0 };
-    return db.tx(async (t) => {
-      const r = await batchRow(t, id, true);
-      if (!r.transferred_at) throw new ConsoleError(409, 'NOT_TRANSFERRED', 'This batch has not been transferred.');
-      const ref = String((b && b.transfer_ref) || '').slice(0, 80) || null;
-      await t('UPDATE import_batch SET transfer_result = $2, transfer_ref = COALESCE($3, transfer_ref) WHERE id = $1', [id, JSON.stringify(res), ref]);
-      const detail = `${res.label}: ${res.written} of ${res.received} written`;
-      if (r.status === 'LOADING') await transition(db, t, id, 'ACKNOWLEDGED', actor(s), { detail });
-      else await db.audit({ actor: s.email, role: s.role, action: 'BATCH_TRANSFER_RESULT', target: id, detail }, t);
-      return meta(await batchRow(t, id));
-    });
+  // A message that failed or is uncertain, for the signed-in operator. The same rules as /api/v1/nsr/deliveries.
+  async function delivery(s, id, deliveryId, b, action) {
+    need(s, 'nsr.submit');
+    const d = await pipeline.loader.detail(deliveryId);
+    if (d.batch_id !== id) throw new ConsoleError(404, 'NOT_FOUND', 'No such delivery in this batch.');
+    await pipeline.loader[action](deliveryId, b, s.email);
+    return detail(s, id);
   }
+  // Load starts by itself after an approval. With NSR_WEBHOOK_AUTO_SEND=false an operator starts it here.
+  async function transfer(s, id) {
+    need(s, 'run.start');
+    await batchRow(db.q, id);
+    await pipeline.loader.transferNow(id, actor(s));
+    return meta(await batchRow(db.q, id));
+  }
+  // Earlier consoles reported the result of their own transfer. Load knows it, so this changes nothing.
+  const unchanged = async (s, id) => { need(s, 'run.start'); return meta(await batchRow(db.q, id)); };
 
   // ---- settings ---------------------------------------------------------------------------------
   async function readSettings(s) { need(s, 'settings.edit'); return settings.describe(describeConfig(nsrCfg)); }
@@ -279,8 +278,10 @@ function createConsole({ db, log, settings, nsrCfg, pipeline }) {
     ['POST', /^\/batches\/(BAT-[0-9]{8}-[0-9]{4,10})\/duplicates$/, true, (s, b, p) => resolveDuplicate(s, p[0], b)],
     ['GET', /^\/batches\/(BAT-[0-9]{8}-[0-9]{4,10})\/rows$/, true, (s, b, p, q) => stagedRows(s, p[0], q)],
     ['GET', /^\/batches\/(BAT-[0-9]{8}-[0-9]{4,10})\/rejects$/, true, (s, b, p) => rejects(s, p[0])],
-    ['POST', /^\/batches\/(BAT-[0-9]{8}-[0-9]{4,10})\/transfer$/, true, (s, b, p) => transfer(s, p[0], b)],
-    ['POST', /^\/batches\/(BAT-[0-9]{8}-[0-9]{4,10})\/result$/, true, (s, b, p) => result(s, p[0], b)],
+    ['POST', /^\/batches\/(BAT-[0-9]{8}-[0-9]{4,10})\/transfer$/, true, (s, b, p) => transfer(s, p[0])],
+    ['POST', /^\/batches\/(BAT-[0-9]{8}-[0-9]{4,10})\/result$/, true, (s, b, p) => unchanged(s, p[0])],
+    ['POST', /^\/batches\/(BAT-[0-9]{8}-[0-9]{4,10})\/review$/, true, (s, b, p) => review(s, p[0], b)],
+    ['POST', /^\/batches\/(BAT-[0-9]{8}-[0-9]{4,10})\/deliveries\/([A-Za-z0-9-]{1,80})\/(retry|reconcile)$/, true, (s, b, p) => delivery(s, p[0], p[1], b, p[2])],
   ];
 
   async function sendFile(res, { download, name }) {
@@ -300,7 +301,7 @@ function createConsole({ db, log, settings, nsrCfg, pipeline }) {
         return fn(s, body, sub.match(re).slice(1), Object.fromEntries(url.searchParams), req);
       }).then((out) => (out && out.download ? sendFile(res, out) : send(res, 200, out))).catch((e) => {
         if (res.headersSent) { (log || console.error)(`${res.traceId} download stopped: ${e.message}`); return res.destroy(); } // a broken file, never a short one that looks complete
-        if (e instanceof ConsoleError || e instanceof TransitionError || e instanceof EtlError) { req.resume(); return fail(res, e.status, e.code, e.message); }
+        if (e instanceof ConsoleError || e instanceof TransitionError || e instanceof EtlError || e instanceof NsrError) { req.resume(); return fail(res, e.status, e.code, e.message); }
         (log || console.error)(`${res.traceId} console error: ${e.stack || e.message}`);
         return fail(res, 500, 'INTERNAL_ERROR', 'Unexpected error; quote the trace ID when reporting it');
       });

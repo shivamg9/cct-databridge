@@ -1,3 +1,7 @@
+// The NSR webhook without a database (the browser demo and its tests). With DATABASE_URL, server/etl/load.js does
+// this work from the approved batches. Without one nothing is ever approved, so nothing can be sent: `approved`
+// refuses every household unless the caller supplies another rule.
+//
 // Outbound NSR workflow: preview, submit, queue, dispatch, retry, reconcile, and a timer that sends what is due.
 // Nothing is sent unless an operator submits households, or submits a transfer with NSR_WEBHOOK_AUTO_SEND=true.
 // Seeding, pulls, pushes and startup never send.
@@ -27,7 +31,53 @@ class NsrError extends Error {
   constructor(status, code, message, details) { super(message); this.status = status; this.code = code; this.details = details || []; }
 }
 
-function createNsrService({ cfg, records, deliveries, log, now, send }) {
+// ---- shared with server/etl/load.js ---------------------------------------------------
+function serialsFrom(cfg, body, single) {
+  const list = single ? [body && body.household_serial] : body && body.household_serials;
+  if (!Array.isArray(list) || !list.length || list.some((s) => typeof s !== 'string' || !SERIAL.test(s))) {
+    throw new NsrError(400, 'INVALID_REQUEST', single ? 'Send { "household_serial": "<serial>" }' : 'Send { "household_serials": ["<serial>", ...] }');
+  }
+  if (new Set(list).size !== list.length) throw new NsrError(400, 'INVALID_REQUEST', 'household_serials has duplicates');
+  if (list.length > cfg.maxBatchHouseholds) throw new NsrError(413, 'BATCH_TOO_LARGE', `At most ${cfg.maxBatchHouseholds} households per request (NSR_WEBHOOK_MAX_BATCH_HOUSEHOLDS); split the batch. Nothing was truncated or sent.`);
+  return list;
+}
+function formatFrom(body, count) {
+  const f = (body && body.batch_format) || (count === 1 ? 'single' : 'records');
+  if (!FORMATS.includes(f) || (f === 'single' && count !== 1)) throw new NsrError(400, 'INVALID_REQUEST', `batch_format must be one of ${FORMATS.join(', ')} ("single" only for one household)`);
+  return f;
+}
+// Ready households in message-sized groups, within the household and byte limits.
+function pack(cfg, ready) {
+  const out = [];
+  let group = [], bytes = ENVELOPE_BYTES;
+  for (const h of ready) {
+    const size = Buffer.byteLength(JSON.stringify(h.message)) + 1;
+    if (group.length && (group.length >= cfg.maxBatchHouseholds || bytes + size > cfg.maxBodyBytes)) { out.push(group); group = []; bytes = ENVELOPE_BYTES; }
+    group.push(h);
+    bytes += size;
+  }
+  if (group.length) out.push(group);
+  return out;
+}
+function backoff(cfg, n) {
+  const exp = Math.min(cfg.retryMaxMs, cfg.retryBaseMs * 2 ** Math.max(0, n - 1));
+  return Math.round(exp / 2 + Math.random() * (exp / 2)); // "equal jitter": between half and all of the step
+}
+// What one answer (client.send) means for a delivery: its next status, and when to send again.
+function outcomeOf(cfg, d, r, now) {
+  const to = (status, more) => ({ status, next_attempt_at: null, last_reason: r.reason, ...more });
+  if (r.outcome === 'ACCEPTED') return to('ACCEPTED');
+  if (r.outcome === 'REJECTED') return to('REJECTED');
+  if (r.outcome === 'UNCERTAIN') return to('CONFIRMATION_PENDING');
+  if (r.outcome === 'FAILED') return to('DELIVERY_FAILED');
+  const tries = d.attempt_count - d.retry_budget_from;
+  if (tries <= cfg.maxRetries) return to('RETRY_SCHEDULED', { next_attempt_at: new Date(now + backoff(cfg, tries)).toISOString() });
+  return to('DELIVERY_FAILED', { last_reason: `${r.reason}; retries used up (${cfg.maxRetries})` });
+}
+
+// approved(serial): may this household be sent? Nothing is, by default.
+function createNsrService({ cfg, records, deliveries, log, now, send, approved }) {
+  const mayLeave = approved || (() => false);
   const clock = now || Date.now;
   const post = send || client.send;
   const say = log || ((line) => console.log(line));
@@ -39,21 +89,6 @@ function createNsrService({ cfg, records, deliveries, log, now, send }) {
   const deliveriesFor = (serial) => Object.values(deliveries.items).filter((d) => d.households.some((h) => h.household_serial === serial))
     .sort((a, b) => b.created_at.localeCompare(a.created_at));
   const brief = (d) => ({ id: d.id, status: d.status, created_at: d.created_at });
-
-  function serialsFrom(body, single) {
-    const list = single ? [body && body.household_serial] : body && body.household_serials;
-    if (!Array.isArray(list) || !list.length || list.some((s) => typeof s !== 'string' || !SERIAL.test(s))) {
-      throw new NsrError(400, 'INVALID_REQUEST', single ? 'Send { "household_serial": "<serial>" }' : 'Send { "household_serials": ["<serial>", ...] }');
-    }
-    if (new Set(list).size !== list.length) throw new NsrError(400, 'INVALID_REQUEST', 'household_serials has duplicates');
-    if (list.length > cfg.maxBatchHouseholds) throw new NsrError(413, 'BATCH_TOO_LARGE', `At most ${cfg.maxBatchHouseholds} households per request (NSR_WEBHOOK_MAX_BATCH_HOUSEHOLDS); split the batch. Nothing was truncated or sent.`);
-    return list;
-  }
-  function formatFrom(body, count) {
-    const f = (body && body.batch_format) || (count === 1 ? 'single' : 'records');
-    if (!FORMATS.includes(f) || (f === 'single' && count !== 1)) throw new NsrError(400, 'INVALID_REQUEST', `batch_format must be one of ${FORMATS.join(', ')} ("single" only for one household)`);
-    return f;
-  }
 
   function listHouseholds(query) {
     const groups = groupHouseholds(records);
@@ -72,7 +107,7 @@ function createNsrService({ cfg, records, deliveries, log, now, send }) {
 
   // ---- preview ----------------------------------------------------------------------
   function preview(body, view) {
-    const serials = serialsFrom(body, false);
+    const serials = serialsFrom(cfg, body, false);
     const format = formatFrom(body, serials.length);
     const groups = groupHouseholds(records);
     const built = serials.map((s) => build(s, groups));
@@ -95,7 +130,7 @@ function createNsrService({ cfg, records, deliveries, log, now, send }) {
   async function submit(body, { single, operator, idempotencyKey }) {
     if (!cfg.enabled) throw new NsrError(503, 'NSR_WEBHOOK_DISABLED', 'The NSIPA Registry webhook is disabled (NSR_WEBHOOK_ENABLED=false). Nothing was sent.');
     if (!body || body.confirm !== true) throw new NsrError(400, 'CONFIRMATION_REQUIRED', 'Preview first, then send "confirm": true to submit');
-    const serials = single ? serialsFrom(body, true) : serialsFrom(body, false);
+    const serials = serialsFrom(cfg, body, single);
     const format = single ? 'single' : formatFrom(body, serials.length);
     if (idempotencyKey) {
       const prior = Object.values(deliveries.items).find((d) => d.idempotency_key === idempotencyKey);
@@ -105,6 +140,8 @@ function createNsrService({ cfg, records, deliveries, log, now, send }) {
         return { status: 200, delivery: summary(prior), replayed: true };
       }
     }
+    const waiting = serials.filter((s) => !mayLeave(s));
+    if (waiting.length) throw new NsrError(409, 'NOT_APPROVED', 'Only households of an approved batch can be sent. Nothing was sent.', waiting.map((s) => ({ household_serial: s })));
     const groups = groupHouseholds(records);
     const built = serials.map((s) => build(s, groups));
     const invalid = built.filter((h) => h.status !== 'READY');
@@ -139,20 +176,6 @@ function createNsrService({ cfg, records, deliveries, log, now, send }) {
     };
   }
 
-  // Ready households in message-sized groups, within the household and byte limits.
-  function batches(ready) {
-    const out = [];
-    let group = [], bytes = ENVELOPE_BYTES;
-    for (const h of ready) {
-      const size = Buffer.byteLength(JSON.stringify(h.message));
-      if (group.length && (group.length >= cfg.maxBatchHouseholds || bytes + size > cfg.maxBodyBytes)) { out.push(group); group = []; bytes = ENVELOPE_BYTES; }
-      group.push(h);
-      bytes += size;
-    }
-    if (group.length) out.push(group);
-    return out;
-  }
-
   // Automatic send: stores the batches and returns at once; the timer sends them, so closing the page does not
   // stop them, and a restart picks them up. Anything not ready is skipped and reported. A household sent in an
   // earlier batch is sent again: DataBridge looks at one batch at a time; the NSIPA Registry de-duplicates.
@@ -168,12 +191,13 @@ function createNsrService({ cfg, records, deliveries, log, now, send }) {
     const groups = groupHouseholds(records);
     const ready = [], skipped = [];
     for (const serial of new Set(list)) {
+      if (!mayLeave(serial)) { skipped.push({ household_serial: serial, codes: ['NOT_APPROVED'] }); continue; }
       const h = build(serial, groups);
       if (h.status !== 'READY') skipped.push({ household_serial: serial, codes: h.errors.map((e) => e.code) });
       else if (Buffer.byteLength(JSON.stringify(h.message)) + ENVELOPE_BYTES > cfg.maxBodyBytes) skipped.push({ household_serial: serial, codes: ['BATCH_TOO_LARGE'] });
       else ready.push(h);
     }
-    const created = batches(ready).map((group) => newDelivery(group, group.length === 1 ? 'single' : 'records', { operator, origin: 'auto', source }));
+    const created = pack(cfg, ready).map((group) => newDelivery(group, group.length === 1 ? 'single' : 'records', { operator, origin: 'auto', source }));
     for (const d of created) deliveries.items[d.id] = d;
     if (created.length) deliveries.save();
     for (const d of created) deliveries.audit({ action: 'NSR_QUEUED', delivery_id: d.id, operator, format: d.format, households: d.households.map((h) => h.household_serial), records: recordCount(d), message_id: d.message_id });
@@ -183,11 +207,6 @@ function createNsrService({ cfg, records, deliveries, log, now, send }) {
   const recordCount = (d) => d.households.reduce((n, h) => n + h.record_ids.length, 0);
 
   const envelopeFor = (d) => buildEnvelope({ messages: d.messages, format: d.format, messageId: d.message_id, timestamp: d.message_timestamp, partnerId: cfg.partnerId, signature: cfg.signature });
-
-  function backoff(n) {
-    const exp = Math.min(cfg.retryMaxMs, cfg.retryBaseMs * 2 ** Math.max(0, n - 1));
-    return Math.round(exp / 2 + Math.random() * (exp / 2)); // "equal jitter": between half and all of the step
-  }
 
   // Sends one delivery once. The in-flight flag is written to disk first, so a crash mid-send is detected on restart.
   async function dispatch(id, actor) {
@@ -204,21 +223,9 @@ function createNsrService({ cfg, records, deliveries, log, now, send }) {
       const r = await post(cfg, JSON.stringify(envelopeFor(d)));
       const at = new Date(clock()).toISOString();
       d.attempts.push({ n: d.attempt_count, at, outcome: r.outcome, http_status: r.httpStatus, duration_ms: r.durationMs, error_code: r.errorCode, reason: r.reason });
-      d.last_reason = r.reason;
       if (r.ack) d.ack = r.ack;
       if (r.ack && r.ack.correlation_id) d.correlation_id = r.ack.correlation_id;
-      d.next_attempt_at = null;
-      if (r.outcome === 'ACCEPTED') d.status = 'ACCEPTED';
-      else if (r.outcome === 'REJECTED') d.status = 'REJECTED';
-      else if (r.outcome === 'UNCERTAIN') d.status = 'CONFIRMATION_PENDING';
-      else if (r.outcome === 'FAILED') d.status = 'DELIVERY_FAILED';
-      else if (d.attempt_count - d.retry_budget_from <= cfg.maxRetries) {
-        d.status = 'RETRY_SCHEDULED';
-        d.next_attempt_at = new Date(clock() + backoff(d.attempt_count - d.retry_budget_from)).toISOString();
-      } else {
-        d.status = 'DELIVERY_FAILED';
-        d.last_reason = `${r.reason}; retries used up (${cfg.maxRetries})`;
-      }
+      Object.assign(d, outcomeOf(cfg, d, r, clock()));
       d.in_flight = false;
       d.updated_at = at;
       deliveries.save();
@@ -331,4 +338,4 @@ function createNsrService({ cfg, records, deliveries, log, now, send }) {
   return { listHouseholds, preview, submit, queue, retry, reconcile, list, detail, recover, tick, start, stop, config: () => publicConfig(cfg) };
 }
 
-module.exports = { createNsrService, NsrError };
+module.exports = { createNsrService, NsrError, SERIAL, MAX_QUEUE_SERIALS, serialsFrom, formatFrom, pack, outcomeOf };

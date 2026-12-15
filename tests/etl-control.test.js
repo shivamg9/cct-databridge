@@ -134,7 +134,7 @@ test('migration: an existing database moves to the new schemas and statuses; run
     assert.deepEqual(got, { A: ['RECEIVED', null], B: ['RECEIVED', null], C: ['REJECTED', 'ap@x'], D: ['LOADED', 'ap@x'] });
     // A and B wait for approval again: the server checks them first (see etl-transform.test.js).
     assert.match((await db.q("SELECT detail FROM control.audit_log WHERE target = 'B' ORDER BY id")).rows[0].detail, /withdrawn on upgrade/);
-    assert.equal((await db.q('SELECT count(*)::int AS n FROM control.outbound_record')).rows[0].n, 1, 'records are kept');
+    assert.equal((await db.q('SELECT count(*)::int AS n FROM control.legacy_outbound_record')).rows[0].n, 1, 'records are kept');
     await assert.rejects(db.q("UPDATE control.audit_log SET actor = 'x'"), /append-only/, 'the trigger moved with its table');
     await Promise.all([db.migrate(), db.migrate()]);
     const files = fs.readdirSync(path.join(ROOT, 'server/db/migrations')).length;

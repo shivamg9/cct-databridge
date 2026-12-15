@@ -28,12 +28,13 @@ const fs = require('node:fs');
 const http = require('node:http');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { pushRecord, pullRecords, createStore, seedFromIngestion } = require('./records.js');
+const { pushRecord, pullRecords, pullQuery, createStore, seedFromIngestion } = require('./records.js');
 const { nsrConfigFromEnv } = require('./integrations/nsr/config.js');
 const { createDeliveryStore } = require('./integrations/nsr/delivery-store.js');
 const { createNsrService, NsrError } = require('./integrations/nsr/delivery-service.js');
 const { createConsole } = require('./console.js');
 const { settingsFromEnv, createSettings, purgeDelayMs } = require('./etl/settings.js');
+const { commitCheckError } = require('./integrations/nsr/commit-check.js');
 const { createPipeline } = require('./etl/pipeline.js');
 const { EtlError } = require('./etl/errors.js');
 
@@ -66,13 +67,17 @@ function configFromEnv(env, argv) {
   // Delivery state sits next to the record store, so it lives on the same volume.
   const nsrDeliveryFile = env.NSR_WEBHOOK_DELIVERY_FILE || path.join(path.dirname(dataFile), `${mode}-nsr-deliveries.json`);
   const etl = settingsFromEnv(env, { mode });
+  if (nsr.enabled && !env.DATABASE_URL) throw new Error('NSR_WEBHOOK_ENABLED=true needs DATABASE_URL: only households of an approved batch may be sent, and batches live in the database.');
+  const bad = commitCheckError(etl.infra, nsr);
+  if (bad) throw new Error(bad);
+  if (etl.infra.DATABRIDGE_JOB_LEASE_MS <= nsr.timeoutMs) throw new Error('DATABRIDGE_JOB_LEASE_MS must be longer than NSR_WEBHOOK_TIMEOUT_MS, or a slow answer would look like a crash.');
   return { mode, host, port: Number(env.PORT || 8080), apiKey, fullAccessKey, unmaskedPull, seedDemo, dataFile, accessLog: env.DATABRIDGE_ACCESS_LOG || `${dataFile}.access-log.jsonl`, nsr, nsrDeliveryFile, databaseUrl: env.DATABASE_URL || null, etl };
 }
 
 function createServer(opts) {
   opts = opts || {};
   const mode = opts.mode || 'demo';
-  const store = opts.store || createStore(opts.dataFile);
+  const store = opts.pipeline ? createStore(null) : opts.store || createStore(opts.dataFile);
   if (mode === 'demo' && Object.values(store.items).some((it) => it.record.synthetic === false)) {
     throw new Error('This store holds real records (synthetic = false). Start in integration mode, or point DATABRIDGE_DATA_FILE at a demo store.');
   }
@@ -85,8 +90,10 @@ function createServer(opts) {
   // retries of deliveries an operator already submitted.
   const nsrCfg = opts.nsr || nsrConfigFromEnv({}, { mode, apiKey, fullAccessKey });
   const nsrSubmitKey = nsrCfg.submitKey || null;
-  const deliveries = opts.deliveries || createDeliveryStore(opts.nsrDeliveryFile, opts.nsrDeliveryFile ? `${opts.nsrDeliveryFile}.audit.jsonl` : null);
-  const nsr = createNsrService({ cfg: nsrCfg, records: store, deliveries, log: opts.log, now: opts.now, send: opts.nsrSend });
+  // With a database every send starts from an approved batch (server/etl/load.js) and nothing is kept in memory.
+  const pipeline = opts.pipeline || null;
+  const deliveries = pipeline ? null : createDeliveryStore(opts.nsrDeliveryFile, opts.nsrDeliveryFile ? `${opts.nsrDeliveryFile}.audit.jsonl` : null);
+  const nsr = pipeline ? pipeline.loader : createNsrService({ cfg: nsrCfg, records: store, deliveries, log: opts.log, now: opts.now, send: opts.nsrSend, approved: opts.approved });
   // Console API: only with a database. Without one the console works in the browser alone (nothing is saved).
   const consoleApi = opts.db ? createConsole({ db: opts.db, log: opts.log, settings: opts.settings, nsrCfg, pipeline: opts.pipeline }) : null;
 
@@ -166,32 +173,39 @@ function createServer(opts) {
     // The full-access key keeps its purpose check and access log even when demo unmasked pull is on.
     const v = viewFor(req, res, level);
     if (!v) return;
-    const out = pullRecords(store, Object.fromEntries(url.searchParams), { view: v.view });
-    if (!out.ok) return fail(res, 400, 'INVALID_QUERY', 'Invalid query parameters', out.errors);
-    logAccess(res, v.purpose, url.search, out.items.map((i) => i.record.internal_record_id));
-    const { ok, ...result } = out;
-    send(res, 200, result);
+    const query = Object.fromEntries(url.searchParams);
+    const answer = (out) => {
+      if (!out.ok) return fail(res, 400, 'INVALID_QUERY', 'Invalid query parameters', out.errors);
+      logAccess(res, v.purpose, url.search, out.items.map((i) => i.record.internal_record_id));
+      const { ok, ...result } = out;
+      return send(res, 200, result);
+    };
+    if (!opts.pipeline) return answer(pullRecords(store, query, { view: v.view }));
+    // With a database: approved and loaded records only.
+    const q = pullQuery(query);
+    if (q.errors.length) return answer({ ok: false, errors: q.errors });
+    return opts.pipeline.loader.records(q, v.view).then(answer).catch((e) => { console.error(res.traceId, e); return fail(res, 500, 'INTERNAL_ERROR', 'Unexpected error; quote the trace ID when reporting it'); });
   }
 
   // ---- NSR webhook routes. Reads need the API key; submit, retry and reconcile need the NSR submit key. ----
   const submitWith = (single) => (ctx) => ctx.body((b) => nsr.submit(b, { single, operator: ctx.operator, idempotencyKey: ctx.idempotencyKey }).then((r) => ctx.ok(r.status, r.delivery)));
   const NSR_ROUTES = [
-    ['GET', /^\/api\/v1\/nsr\/config$/, 'read', (ctx) => ctx.ok(200, nsr.config())],
-    ['GET', /^\/api\/v1\/nsr\/households$/, 'read', (ctx) => ctx.ok(200, nsr.listHouseholds(ctx.query))],
-    ['POST', /^\/api\/v1\/nsr\/preview$/, 'read', (ctx) => ctx.body((b) => {
+    ['GET', /^\/api\/v1\/nsr\/config$/, 'read', async (ctx) => ctx.ok(200, nsr.config())],
+    ['GET', /^\/api\/v1\/nsr\/households$/, 'read', async (ctx) => ctx.ok(200, await nsr.listHouseholds(ctx.query))],
+    ['POST', /^\/api\/v1\/nsr\/preview$/, 'read', (ctx) => ctx.body(async (b) => {
       const v = viewFor(ctx.req, ctx.res, ctx.level);
       if (!v) return;
-      const out = nsr.preview(b, v.view);
+      const out = await nsr.preview(b, v.view);
       logAccess(ctx.res, v.purpose, 'nsr-preview', out.households.flatMap((h) => h.record_ids));
       ctx.ok(200, out);
     })],
     ['POST', /^\/api\/v1\/nsr\/submit$/, 'submit', submitWith(true)],
     ['POST', /^\/api\/v1\/nsr\/submit\/batch$/, 'submit', submitWith(false)],
-    ['POST', /^\/api\/v1\/nsr\/submit\/auto$/, 'submit', (ctx) => ctx.body((b) => { const r = nsr.queue(b, { operator: ctx.operator }); ctx.ok(r.status, r.body); })],
-    ['GET', /^\/api\/v1\/nsr\/deliveries$/, 'read', (ctx) => ctx.ok(200, nsr.list(ctx.query))],
-    ['GET', /^\/api\/v1\/nsr\/deliveries\/([A-Za-z0-9-]{1,80})$/, 'read', (ctx) => ctx.ok(200, nsr.detail(ctx.params[0]))],
+    ['POST', /^\/api\/v1\/nsr\/submit\/auto$/, 'submit', (ctx) => ctx.body(async (b) => { const r = await nsr.queue(b, { operator: ctx.operator }); ctx.ok(r.status, r.body); })],
+    ['GET', /^\/api\/v1\/nsr\/deliveries$/, 'read', async (ctx) => ctx.ok(200, await nsr.list(ctx.query))],
+    ['GET', /^\/api\/v1\/nsr\/deliveries\/([A-Za-z0-9-]{1,80})$/, 'read', async (ctx) => ctx.ok(200, await nsr.detail(ctx.params[0]))],
     ['POST', /^\/api\/v1\/nsr\/deliveries\/([A-Za-z0-9-]{1,80})\/retry$/, 'submit', (ctx) => ctx.body((b) => nsr.retry(ctx.params[0], b, ctx.operator).then((d) => ctx.ok(200, d)), true)],
-    ['POST', /^\/api\/v1\/nsr\/deliveries\/([A-Za-z0-9-]{1,80})\/reconcile$/, 'submit', (ctx) => ctx.body((b) => ctx.ok(200, nsr.reconcile(ctx.params[0], b, ctx.operator)))],
+    ['POST', /^\/api\/v1\/nsr\/deliveries\/([A-Za-z0-9-]{1,80})\/reconcile$/, 'submit', (ctx) => ctx.body(async (b) => ctx.ok(200, await nsr.reconcile(ctx.params[0], b, ctx.operator)))],
   ];
   function handleNsr(req, res, url, level) {
     const matches = NSR_ROUTES.map(([m, re, need, fn]) => ({ m, need, fn, p: url.pathname.match(re) })).filter((r) => r.p);
@@ -256,9 +270,8 @@ function createServer(opts) {
   server.nsr = nsr;
   server.deliveries = deliveries;
   server.console = consoleApi;
-  nsr.start();
-  server.on('close', () => nsr.stop());
-  if (opts.pipeline) opts.pipeline.start();
+  if (pipeline) pipeline.start();
+  else { nsr.start(); server.on('close', () => nsr.stop()); }
   return server;
 }
 
@@ -266,19 +279,11 @@ function createServer(opts) {
 // PostgreSQL. The retention job removes staged rows older than the retention period.
 async function withDatabase(cfg) {
   if (!cfg.databaseUrl) return cfg;
-  const { openDb, recordStore, deliveryStore } = require('./db.js');
+  const { openDb } = require('./db.js');
   const db = await openDb(cfg.databaseUrl, { poolMax: cfg.etl.infra.DATABRIDGE_DB_POOL_MAX, log: cfg.log });
   const settings = createSettings(db, cfg.etl);
   await db.migrate();
   await db.seed({ mode: cfg.mode });
-  const [store, deliveries] = await Promise.all([recordStore(db), deliveryStore(db)]);
-  // One-time move from the JSON files used before PostgreSQL: only into empty tables, files left in place.
-  for (const [file, target, what] of [[cfg.dataFile, store, 'records'], [cfg.nsrDeliveryFile, deliveries, 'NSIPA deliveries']]) {
-    if (Object.keys(target.items).length || !file || !fs.existsSync(file)) continue;
-    Object.assign(target.items, JSON.parse(fs.readFileSync(file, 'utf8')));
-    await target.save();
-    console.log(`Imported ${Object.keys(target.items).length} ${what} from ${file} into PostgreSQL.`);
-  }
   async function purge() {
     try {
       const { landing_retention_days: days } = await settings.current();
@@ -291,10 +296,10 @@ async function withDatabase(cfg) {
   if (!cfg.etl.infra.DATABRIDGE_PURGE_AT) await purge();
   schedule();
   const pipeline = createPipeline({ db, settings, mode: cfg.mode, nsr: cfg.nsr, log: cfg.log });
-  await pipeline.prepare();
+  await pipeline.prepare({ records: cfg.dataFile, deliveries: cfg.nsrDeliveryFile });
   const closeDb = db.close;
   db.close = async () => { clearTimeout(timer); await pipeline.stop(); return closeDb(); };
-  return { ...cfg, db, settings, pipeline, store, deliveries };
+  return { ...cfg, db, settings, pipeline };
 }
 
 if (require.main === module) {
@@ -306,7 +311,8 @@ if (require.main === module) {
     try { cfg = await withDatabase(cfg); } catch (e) { console.error(`Database: ${e.message}`); process.exit(1); }
     let server;
     try { server = createServer(cfg); } catch (e) { console.error(e.message); process.exit(1); }
-    if (cfg.seedDemo) console.log(`Seeded ${seedFromIngestion(server.store)} synthetic records from the ingestion pipeline.`);
+    if (cfg.seedDemo && cfg.db) console.log('--seed-demo adds nothing with a database: records enter through batches that are approved.');
+    else if (cfg.seedDemo) console.log(`Seeded ${seedFromIngestion(server.store)} synthetic records from the ingestion pipeline.`);
     server.listen(cfg.port, cfg.host, () => {
     console.log(cfg.db ? 'Database: PostgreSQL.' : 'Database: none (JSON files; the console saves nothing).');
     console.log(`CCT DataBridge API (${cfg.mode} mode) on http://${cfg.host}:${cfg.port}/api/v1/records · store ${cfg.db ? 'PostgreSQL' : cfg.dataFile}`);

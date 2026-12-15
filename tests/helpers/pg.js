@@ -19,7 +19,7 @@ async function wipe(prepare) {
 // A migrated, seeded database without a server. prepare(q) runs before the migration.
 async function openFresh(prepare) {
   await wipe(prepare);
-  const db = await require('../../server/db.js').openDb(URL_, { poolMax: 10, log: () => {} });
+  const db = await require('../../server/db.js').openDb(URL_, { poolMax: 10, log: process.env.TEST_LOG ? console.error : () => {} });
   await db.migrate();
   await db.seed({ mode: 'demo' });
   return { db, close: () => db.close() };
@@ -30,7 +30,7 @@ async function startServer(env, opts) {
   await wipe(opts && opts.prepare);
   const files = fs.mkdtempSync(path.join(os.tmpdir(), 'databridge-files-'));
   const { createServer, configFromEnv, withDatabase } = require('../../server/api.js');
-  const cfg = await withDatabase({ ...configFromEnv({ DATABASE_URL: URL_, DATABRIDGE_FILE_STORE_PATH: files, DATABRIDGE_WORKER_POLL_MS: '50', ...env }, []), log: () => {} });
+  const cfg = await withDatabase({ ...configFromEnv({ DATABASE_URL: URL_, DATABRIDGE_FILE_STORE_PATH: files, DATABRIDGE_WORKER_POLL_MS: '50', ...env }, []), log: process.env.TEST_LOG ? console.error : () => {} });
   const server = createServer({ ...cfg, ...opts });
   await new Promise((ok) => server.listen(0, '127.0.0.1', ok));
   const base = `http://127.0.0.1:${server.address().port}`;
@@ -60,7 +60,7 @@ async function startServer(env, opts) {
     const res = await fetch(`${base}/api/v1/records`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...(key ? { 'X-API-Key': key } : {}) }, body: JSON.stringify(record) });
     return { status: res.status, body: await res.json() };
   };
-  const close = async () => { await new Promise((ok) => server.close(ok)); await cfg.store.flush(); await cfg.deliveries.flush(); await cfg.db.close(); fs.rmSync(files, { recursive: true, force: true, maxRetries: 5 }); };
+  const close = async () => { await new Promise((ok) => server.close(ok)); await cfg.db.close(); fs.rmSync(files, { recursive: true, force: true, maxRetries: 5 }); };
   return { server, base, call, login, upload, reach, push, files, cfg, db: cfg.db, close };
 }
 

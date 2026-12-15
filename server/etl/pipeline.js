@@ -5,6 +5,7 @@ const { createFileStore } = require('./file-store.js');
 const { createJobs } = require('./jobs.js');
 const { createExtract } = require('./extract.js');
 const { createTransform } = require('./transform.js');
+const { createLoader } = require('./load.js');
 const { createReview } = require('./review.js');
 const { transition, stageEvent, isAllowed } = require('./statuses.js');
 
@@ -31,9 +32,15 @@ function createPipeline({ db, settings, mode, nsr, log }) {
   const extract = createExtract(ctx);
   const transform = createTransform(ctx, extract);
   const review = createReview(ctx);
-  Object.assign(handlers, { LAND: extract.landFile, TRANSFORM: transform.run });
+  const loader = createLoader(ctx);
+  Object.assign(handlers, { LAND: extract.landFile, TRANSFORM: transform.run, LOAD: loader.load, COMMIT: loader.commit, RECONCILE: loader.reconcileBatch });
 
-  return { ...ctx, extract, transform, review, prepare: transform.adoptBrowserBatches, start: jobs.start, stop: jobs.stop };
+  return { ...ctx, extract, transform, review, loader,
+    // Once at every start, before anything runs: data from earlier versions, and approved batches to go on with.
+    prepare: async (jsonFiles) => { await transform.adoptBrowserBatches(); await loader.prepare(jsonFiles); },
+    start: () => { jobs.start(); loader.start(); },
+    stop: async () => { await jobs.stop(); await loader.stop(); },
+  };
 }
 
 module.exports = { createPipeline };

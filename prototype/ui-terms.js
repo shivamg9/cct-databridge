@@ -101,7 +101,7 @@
     RECORDS_RETRIED: 'Records retried', RUN_RECONCILED: 'Transfer reconciled', DRY_RUN_EXECUTED: 'Validation run', SOURCE_CREATED: 'Source added', SOURCE_UPDATED: 'Source updated',
     SOURCE_REMOVED: 'Source removed', SOURCE_CONNECTION_TESTED: 'Connection checked',
     MAPPING_PUBLISHED: 'Mapping published', DESTINATION_UPDATED: 'Destination updated', RAW_PAYLOAD_VIEWED: 'Payload viewed', REPORT_DOWNLOADED: 'Report downloaded',
-    MATCH_REVIEWED: 'Duplicate reviewed', DUPLICATE_RESOLVED: 'Possible duplicate resolved', REJECTS_DOWNLOADED: 'Held households downloaded',
+    MATCH_REVIEWED: 'Duplicate reviewed', DUPLICATE_RESOLVED: 'Possible duplicate resolved', REJECTS_DOWNLOADED: 'Held households downloaded', RECONCILE_MISMATCH: 'Row counts do not match', TRANSFER_STARTED: 'Transfer started',
     BATCH_SUBMITTED: 'Sent for approval', BATCH_APPROVED: 'Batch approved', BATCH_RETURNED: 'Batch returned', BATCH_TRANSFERRED: 'Batch transferred', BATCH_APPROVAL_DENIED: 'Approval refused',
     BATCH_RECEIVED: 'File received', BATCH_LANDED: 'Rows stored', BATCH_TRANSFORMED: 'Checks finished', BATCH_PENDING_APPROVAL: 'Sent for approval', BATCH_REJECTED: 'Batch returned', BATCH_LOADING: 'Transfer started',
     BATCH_RETURNED_FOR_REVIEW: 'Returned for review', BATCH_ACKNOWLEDGED: 'Received by NSIPA Registry', BATCH_LOADED: 'Saved in NSIPA Registry', BATCH_PARTIALLY_LOADED: 'Partly loaded', BATCH_RECONCILED: 'Batch reconciled', BATCH_STOPPED: 'Batch stopped',

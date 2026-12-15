@@ -37,8 +37,15 @@ function classify(status, body) {
   return { outcome: 'UNCERTAIN', reason: `NSIPA Registry failed while handling the message (HTTP ${status}); it may or may not have been ingested`, ack };
 }
 
+// Connections are kept open between messages. An idle one is closed after IDLE_MS, before the far end is likely to
+// close it: a message written to a connection that is just closing would count as uncertain.
+const IDLE_MS = 4000;
+function keepAliveAgent(cfg, maxSockets) {
+  return new (cfg.endpoint.startsWith('https:') ? https : http).Agent({ keepAlive: true, maxSockets, timeout: IDLE_MS });
+}
+
 // Sends body (a JSON string). Resolves, never rejects: { outcome, reason, httpStatus, ack, durationMs, errorCode }.
-function send(cfg, body) {
+function send(cfg, body, agent) {
   const url = new URL(cfg.endpoint);
   const lib = url.protocol === 'https:' ? https : http;
   const started = Date.now();
@@ -46,7 +53,7 @@ function send(cfg, body) {
     let written = false, settled = false;
     const done = (r) => { if (!settled) { settled = true; clearTimeout(timer); resolve({ durationMs: Date.now() - started, httpStatus: null, ack: null, errorCode: null, ...r }); } };
     const req = lib.request(url, {
-      method: 'POST',
+      method: 'POST', agent,
       headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body), Accept: 'application/json', 'User-Agent': 'CCT-DataBridge-NSR-Webhook' },
     }, (res) => {
       const chunks = []; let size = 0;
@@ -67,9 +74,10 @@ function send(cfg, body) {
       if (NOT_SENT.has(code) || !written) return done({ outcome: 'RETRY', reason: `Could not reach NSIPA Registry (${code})`, errorCode: code });
       return done({ outcome: 'UNCERTAIN', reason: `The connection to NSIPA Registry failed after the message was sent (${code})`, errorCode: code });
     });
+    req.setTimeout(0); // the agent's idle limit is for waiting connections; this request has its own below
     const timer = setTimeout(() => { const e = new Error('timeout'); e.code = 'ETIMEDOUT_DB'; req.destroy(e); }, cfg.timeoutMs);
     req.end(body);
   });
 }
 
-module.exports = { send, classify, redact };
+module.exports = { send, keepAliveAgent, classify, redact };

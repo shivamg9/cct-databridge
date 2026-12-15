@@ -52,7 +52,7 @@ test('console API: a batch is checked by the server, then approved by another pe
     assert.deepEqual([d.status, d.counts.received, d.counts.passed], ['PENDING_APPROVAL', 30, 30]);
     assert.ok(d.rows.length > 0 && d.rows.length <= 20, 'a sample, not every row');
     assert.match(d.rows[0].mapped.nin, /^\*+\d{4}$/, 'masked');
-    assert.equal((await t.call('POST', `/batches/${b.id}/transfer`, {}, op)).status, 409, 'not before approval');
+    assert.equal((await t.call('POST', `/batches/${b.id}/transfer`, {}, op)).body.status, 'PENDING_APPROVAL', 'the old transfer call starts nothing');
     assert.equal((await t.call('POST', `/batches/${b.id}/decision`, { decision: 'RETURN' }, ap)).status, 422, 'a return needs a reason');
     const mine = (await t.upload(admin, 'g.csv', csv([...people(3, 500)]))).body;
     await t.reach(mine.id, 'PENDING_APPROVAL');

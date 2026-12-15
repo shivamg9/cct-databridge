@@ -32,6 +32,7 @@ data:
   NSR_SEND_CONCURRENCY: "4"                                    # Messages sent to the NSIPA Registry at the same time, per process
   NSR_SEND_RATE_PER_SEC: "0"                                   # Most messages per second, per process (0 = no limit)
   NSR_COMMIT_CHECK: "none"                                     # How a save in the NSIPA Registry is confirmed (method still open)
+  NSR_COMMIT_CHECK_URL: ""
   NSR_COMMIT_CHECK_INTERVAL_MS: "60000"                        # Time between save checks, in ms (poll only)
   # ---- defaults for business settings ----
   DATABRIDGE_HOLD_THRESHOLD_PCT: "20"                          # Stop a file when more than this share of its households is held (%)

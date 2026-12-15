@@ -43,7 +43,8 @@ function nsrCfg(base, extra) {
 async function withApi(opts, fn) {
   const logs = [];
   const clock = { t: NOW };
-  const server = createServer({ apiKey: KEYS.apiKey, log: (l) => logs.push(l), now: () => clock.t, ...opts });
+  // No database here, so there are no batches. This rule stands in for their approval.
+  const server = createServer({ approved: () => true, apiKey: KEYS.apiKey, log: (l) => logs.push(l), now: () => clock.t, ...opts });
   await new Promise((ok) => server.listen(0, '127.0.0.1', ok));
   const base = `http://127.0.0.1:${server.address().port}/api/v1`;
   const call = async (method, p, body, headers) => {
@@ -724,7 +725,7 @@ test('a queued send survives a restart: it is on disk before sending, and the ne
     const before = path.join(dir, 'before.json'), after = path.join(dir, 'after.json');
     const store = storeWith(F.household('HH-AUTO-7', 1));
     const cfg = nsrCfg(mock.base, { autoSend: true });
-    const first = createNsrService({ cfg, records: store, deliveries: createDeliveryStore(before), log: () => {}, send: async () => ({ outcome: 'ACCEPTED', httpStatus: 200, durationMs: 1, ack: null, reason: 'ok', errorCode: null }) });
+    const first = createNsrService({ approved: () => true, cfg, records: store, deliveries: createDeliveryStore(before), log: () => {}, send: async () => ({ outcome: 'ACCEPTED', httpStatus: 200, durationMs: 1, ack: null, reason: 'ok', errorCode: null }) });
     first.queue({ household_serials: ['HH-AUTO-7'], confirm: true }, { operator: 'operator.one' });
     fs.copyFileSync(before, after); // what a crash right after the 202 leaves behind
     const saved = Object.values(JSON.parse(fs.readFileSync(after, 'utf8')));

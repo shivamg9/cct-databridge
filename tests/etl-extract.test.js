@@ -172,7 +172,7 @@ test('pushed records keep their answers, and collect in one batch that closes wh
     assert.equal((await s.push({ ...a, nope: 1 })).status, 400);
     const row = async () => (await s.db.q('SELECT status, origin, submitted_by, rows_uploaded FROM control.import_batch WHERE id = $1', [r1.body.batch_id])).rows[0];
     assert.deepEqual(await row(), { status: 'RECEIVED', origin: 'PUSH', submitted_by: 'api:standard', rows_uploaded: 3 });
-    assert.equal((await s.db.q('SELECT count(*)::int AS n FROM control.outbound_record')).rows[0].n, 0, 'nothing goes straight to the outbox');
+    assert.equal((await s.db.q('SELECT count(*)::int AS n FROM control.nsr_delivery')).rows[0].n, 0, 'nothing goes straight to the outbox');
     // The quiet minute passes.
     await s.db.q("DELETE FROM landing.raw_row WHERE batch_id = $1 AND row_no > 99", [r1.body.batch_id]);
     await s.db.q("ALTER TABLE landing.raw_row DISABLE TRIGGER raw_row_no_update; UPDATE landing.raw_row SET received_at = received_at - interval '2 minutes'; ALTER TABLE landing.raw_row ENABLE TRIGGER raw_row_no_update; UPDATE control.job SET run_after = now()");

@@ -41,6 +41,7 @@ const INFRA = {
   NSR_SEND_CONCURRENCY: [int(4, 1, 256), 'Messages sent to the NSIPA Registry at the same time, per process'],
   NSR_SEND_RATE_PER_SEC: [int(0, 0, 100000), 'Most messages per second, per process (0 = no limit)'],
   NSR_COMMIT_CHECK: [choice('none', 'none', 'poll'), 'How a save in the NSIPA Registry is confirmed (method still open)'],
+  NSR_COMMIT_CHECK_URL: [text(null), 'Address asked for a save, with {correlation_id} (poll only)'],
   NSR_COMMIT_CHECK_INTERVAL_MS: [int(60000, 1000, 86400000), 'Time between save checks, in ms (poll only)'],
 };
 

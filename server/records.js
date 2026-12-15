@@ -193,8 +193,7 @@ function expandRecord(record) {
 // Pull: oldest change first, so a caller can page through and keep the last
 // updated_at it saw as the next updated_since.
 // opts.view: 'masked' (default) applies the sheet's masking; 'full' returns stored values.
-function pullRecords(store, query, opts) {
-  const view = (opts && opts.view) === 'full' ? 'full' : 'masked';
+function pullQuery(query) {
   const errors = [];
   const int = (name, def, min, max) => {
     if (query[name] === undefined) return def;
@@ -211,6 +210,11 @@ function pullRecords(store, query, opts) {
   }
   const changedBy = query.changed_by;
   if (changedBy !== undefined && !ORIGINS.includes(changedBy)) errors.push({ field: 'changed_by', code: 'INVALID_QUERY', message: `changed_by must be one of ${ORIGINS.join(', ')}` });
+  return { errors, page, pageSize, since, changedBy };
+}
+function pullRecords(store, query, opts) {
+  const view = (opts && opts.view) === 'full' ? 'full' : 'masked';
+  const { errors, page, pageSize, since, changedBy } = pullQuery(query);
   if (errors.length) return { ok: false, errors };
   const all = Object.values(store.items)
     .filter((it) => since === null || Date.parse(it.meta.updated_at) > since)
@@ -247,4 +251,4 @@ function seedFromIngestion(store) {
   return added;
 }
 
-module.exports = { validateRecord, pushRecord, pullRecords, maskRecord, maskValue, expandRecord, createStore, seedFromIngestion, hash, stable, FIELDS, CANONICAL, SYSTEM_DEFAULTS, MASK, ORIGINS };
+module.exports = { validateRecord, pushRecord, pullRecords, pullQuery, maskRecord, maskValue, expandRecord, createStore, seedFromIngestion, hash, stable, FIELDS, CANONICAL, SYSTEM_DEFAULTS, MASK, ORIGINS };
