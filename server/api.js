@@ -6,7 +6,7 @@
 //   /api/v1/nsr/...        outbound OpenG2P NSR webhook: households, preview, submit, deliveries
 //                          (see server/integrations/nsr/ and docs/api/nsr-webhook-integration.md)
 //   /api/v1/console/...    console sign-in, configuration, import batches and audit log (needs DATABASE_URL;
-//                          see server/console.js and server/db/schema.sql)
+//                          see server/console.js and server/db/migrations/)
 //
 // Run:  node server/api.js [--seed-demo]
 // Env:  DATABRIDGE_MODE              demo (default: synthetic records only) | integration
@@ -21,7 +21,8 @@
 //       NSR_WEBHOOK_*                NSR webhook settings; off unless NSR_WEBHOOK_ENABLED=true (see nsr/config.js)
 //       DATABASE_URL                 PostgreSQL. When set, records, deliveries, configuration, batches, users and
 //                                    the audit log are stored there (the JSON files are not used)
-//       DATABRIDGE_STAGING_RETENTION_DAYS  days to keep staged row values and outbox records (default 30)
+//       Pipeline settings (DATABRIDGE_UPLOAD_*, DATABRIDGE_WORKER_*, NSR_SEND_*, retention, ...): .env.example lists
+//                                    every one with its default; they are defined in server/etl/settings.js
 'use strict';
 const fs = require('node:fs');
 const http = require('node:http');
@@ -32,6 +33,7 @@ const { nsrConfigFromEnv } = require('./integrations/nsr/config.js');
 const { createDeliveryStore } = require('./integrations/nsr/delivery-store.js');
 const { createNsrService, NsrError } = require('./integrations/nsr/delivery-service.js');
 const { createConsole } = require('./console.js');
+const { settingsFromEnv, createSettings, purgeDelayMs } = require('./etl/settings.js');
 
 const MAX_BODY = 64 * 1024;
 const LOOPBACK = new Set(['127.0.0.1', '::1', 'localhost']);
@@ -61,9 +63,8 @@ function configFromEnv(env, argv) {
   const nsr = nsrConfigFromEnv(env, { mode, apiKey, fullAccessKey });
   // Delivery state sits next to the record store, so it lives on the same volume.
   const nsrDeliveryFile = env.NSR_WEBHOOK_DELIVERY_FILE || path.join(path.dirname(dataFile), `${mode}-nsr-deliveries.json`);
-  const retentionDays = Number(env.DATABRIDGE_STAGING_RETENTION_DAYS || 30);
-  if (!Number.isInteger(retentionDays) || retentionDays < 1) throw new Error('DATABRIDGE_STAGING_RETENTION_DAYS must be a whole number of days, at least 1.');
-  return { mode, host, port: Number(env.PORT || 8080), apiKey, fullAccessKey, unmaskedPull, seedDemo, dataFile, accessLog: env.DATABRIDGE_ACCESS_LOG || `${dataFile}.access-log.jsonl`, nsr, nsrDeliveryFile, databaseUrl: env.DATABASE_URL || null, retentionDays };
+  const etl = settingsFromEnv(env, { mode });
+  return { mode, host, port: Number(env.PORT || 8080), apiKey, fullAccessKey, unmaskedPull, seedDemo, dataFile, accessLog: env.DATABRIDGE_ACCESS_LOG || `${dataFile}.access-log.jsonl`, nsr, nsrDeliveryFile, databaseUrl: env.DATABASE_URL || null, etl };
 }
 
 function createServer(opts) {
@@ -85,7 +86,7 @@ function createServer(opts) {
   const deliveries = opts.deliveries || createDeliveryStore(opts.nsrDeliveryFile, opts.nsrDeliveryFile ? `${opts.nsrDeliveryFile}.audit.jsonl` : null);
   const nsr = createNsrService({ cfg: nsrCfg, records: store, deliveries, log: opts.log, now: opts.now, send: opts.nsrSend });
   // Console API: only with a database. Without one the console works in the browser alone (nothing is saved).
-  const consoleApi = opts.db ? createConsole({ db: opts.db, log: opts.log }) : null;
+  const consoleApi = opts.db ? createConsole({ db: opts.db, log: opts.log, settings: opts.settings, nsrCfg }) : null;
 
   function send(res, status, body, headers) {
     res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Trace-Id': res.traceId, ...(headers || {}) });
@@ -251,11 +252,12 @@ function createServer(opts) {
 }
 
 // With DATABASE_URL: create the tables, seed the first start, and back the record and delivery stores with
-// PostgreSQL. A daily job removes staged rows and outbox records older than the retention period.
+// PostgreSQL. The retention job removes staged rows older than the retention period.
 async function withDatabase(cfg) {
   if (!cfg.databaseUrl) return cfg;
   const { openDb, recordStore, deliveryStore } = require('./db.js');
-  const db = await openDb(cfg.databaseUrl);
+  const db = await openDb(cfg.databaseUrl, { poolMax: cfg.etl.infra.DATABRIDGE_DB_POOL_MAX, log: cfg.log });
+  const settings = createSettings(db, cfg.etl);
   await db.migrate();
   await db.seed({ mode: cfg.mode });
   const [store, deliveries] = await Promise.all([recordStore(db), deliveryStore(db)]);
@@ -266,22 +268,34 @@ async function withDatabase(cfg) {
     await target.save();
     console.log(`Imported ${Object.keys(target.items).length} ${what} from ${file} into PostgreSQL.`);
   }
-  const purge = () => db.purge(cfg.retentionDays).then((n) => { if (n.rows || n.records) console.log(`Retention: removed ${n.rows} staged rows and ${n.records} outbox records older than ${cfg.retentionDays} days.`); }).catch((e) => console.error(`Retention purge failed: ${e.message}`));
-  purge();
-  setInterval(purge, 24 * 3600 * 1000).unref();
-  return { ...cfg, db, store, deliveries };
+  async function purge() {
+    try {
+      const { landing_retention_days: days } = await settings.current();
+      const n = await db.purge(days);
+      if (n.rows) console.log(`Retention: removed ${n.rows} staged rows older than ${days} days.`);
+    } catch (e) { console.error(`Retention purge failed: ${e.message}`); }
+  }
+  let timer = null;
+  const schedule = () => { timer = setTimeout(() => purge().then(schedule), purgeDelayMs(cfg.etl.infra, new Date())); timer.unref(); };
+  if (!cfg.etl.infra.DATABRIDGE_PURGE_AT) await purge();
+  schedule();
+  const closeDb = db.close;
+  db.close = () => { clearTimeout(timer); return closeDb(); };
+  return { ...cfg, db, settings, store, deliveries };
 }
 
 if (require.main === module) {
   (async () => {
     let cfg;
     try { cfg = configFromEnv(process.env, process.argv); } catch (e) { console.error(e.message); process.exit(1); }
+    for (const w of cfg.etl.warnings) console.warn(`Warning: ${w}`);
+    if (cfg.databaseUrl && !cfg.etl.infra.DATABRIDGE_PII_KEY) console.warn('Warning: DATABRIDGE_PII_KEY is not set; personal fields are stored unencrypted (demo mode, synthetic records only).');
     try { cfg = await withDatabase(cfg); } catch (e) { console.error(`Database: ${e.message}`); process.exit(1); }
     let server;
     try { server = createServer(cfg); } catch (e) { console.error(e.message); process.exit(1); }
     if (cfg.seedDemo) console.log(`Seeded ${seedFromIngestion(server.store)} synthetic records from the ingestion pipeline.`);
     server.listen(cfg.port, cfg.host, () => {
-    console.log(cfg.db ? `Database: PostgreSQL (staged rows kept ${cfg.retentionDays} days).` : 'Database: none (JSON files; the console saves nothing).');
+    console.log(cfg.db ? 'Database: PostgreSQL.' : 'Database: none (JSON files; the console saves nothing).');
     console.log(`CCT DataBridge API (${cfg.mode} mode) on http://${cfg.host}:${cfg.port}/api/v1/records · store ${cfg.db ? 'PostgreSQL' : cfg.dataFile}`);
     if (!cfg.apiKey) console.log('DATABRIDGE_API_KEY not set: no authentication (local use only).');
     if (cfg.mode === 'demo') console.log('Demo mode: records with synthetic=false are rejected.');

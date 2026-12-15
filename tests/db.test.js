@@ -7,30 +7,12 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 
-const URL_ = process.env.TEST_DATABASE_URL;
+const { skip, startServer } = require('./helpers/pg.js');
 let JSDOM = null;
 try { ({ JSDOM } = require('jsdom')); } catch (_) { /* browser test skipped */ }
-const skip = URL_ ? false : 'TEST_DATABASE_URL not set';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-async function freshServer() {
-  const { Pool } = require('pg');
-  const p = new Pool({ connectionString: URL_ });
-  await p.query('DROP SCHEMA public CASCADE; CREATE SCHEMA public;');
-  await p.end();
-  const { createServer, configFromEnv, withDatabase } = require('../server/api.js');
-  const cfg = await withDatabase({ ...configFromEnv({ DATABASE_URL: URL_ }, []), log: () => {} });
-  const server = createServer(cfg);
-  await new Promise((ok) => server.listen(0, '127.0.0.1', ok));
-  const base = `http://127.0.0.1:${server.address().port}`;
-  const call = async (method, p2, body, token) => {
-    const res = await fetch(base + '/api/v1/console' + p2, { method, headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}), ...(body ? { 'Content-Type': 'application/json' } : {}) }, body: body ? JSON.stringify(body) : undefined });
-    return { status: res.status, body: await res.json() };
-  };
-  const login = async (who) => (await call('POST', '/login', { email: `${who}@databridge.com`, password: `${who[0].toUpperCase()}${who.slice(1)}@123` })).body.token;
-  const close = async () => { await new Promise((ok) => server.close(ok)); await cfg.store.flush(); await cfg.deliveries.flush(); await cfg.db.close(); };
-  return { server, base, call, login, db: cfg.db, close };
-}
+const freshServer = () => startServer();
 
 const rows = (n) => Array.from({ length: n }, (_, i) => ({ source_ref: `f.csv#row${i + 2}`, status: i === n - 1 ? 'INVALID' : 'ACCEPTED', raw: { nin: `99${i}` }, mapped: { nin: `99${i}` }, issues: [] }));
 const batchBody = (over) => ({ source_id: 'SRC-LGA-UPLOAD', mode: 'IMPORT', mapping_version: 1, validation_ref: 'DRY-0001', file_meta: { name: 'f.csv', checksum: 'abc' }, rows: rows(3), ...over });
@@ -67,7 +49,7 @@ test('console API: a batch is staged, approved by another person, then transferr
     assert.equal((await t.call('POST', '/batches', batchBody({ mapping_version: 9 }), op)).status, 409, 'validated against the current mapping');
     const b = (await t.call('POST', '/batches', batchBody(), op)).body;
     assert.match(b.id, /^BAT-\d{8}-\d{4}$/);
-    assert.deepEqual([b.status, b.counts.received, b.counts.passed, b.counts.issues], ['AWAITING_APPROVAL', 3, 2, 1], 'counts come from the rows');
+    assert.deepEqual([b.status, b.counts.received, b.counts.passed, b.counts.issues], ['PENDING_APPROVAL', 3, 2, 1], 'counts come from the rows');
     const d = (await t.call('GET', `/batches/${b.id}`, null, ap)).body;
     assert.equal(d.rows.length, 3, 'the approver sees every staged row');
     assert.equal((await t.call('POST', `/batches/${b.id}/transfer`, {}, op)).status, 409, 'not before approval');
@@ -77,7 +59,7 @@ test('console API: a batch is staged, approved by another person, then transferr
     assert.equal((await t.call('POST', `/batches/${b.id}/decision`, { decision: 'APPROVE' }, ap)).body.status, 'APPROVED');
     assert.equal((await t.call('POST', `/batches/${b.id}/decision`, { decision: 'RETURN', reason: 'late' }, ap)).status, 409);
     const tr = (await t.call('POST', `/batches/${b.id}/transfer`, {}, op)).body;
-    assert.deepEqual([tr.status, tr.transferred_by], ['TRANSFERRED', 'operator@databridge.com']);
+    assert.deepEqual([tr.status, tr.transferred_by], ['LOADING', 'operator@databridge.com']);
     assert.equal((await t.call('POST', `/batches/${b.id}/transfer`, {}, op)).status, 409, 'transferred once');
     const res = (await t.call('POST', `/batches/${b.id}/result`, { transfer_ref: 'RUN-1', result: { status: 'COMPLETED', label: 'Completed', received: 3, written: 2 } }, op)).body;
     assert.deepEqual([res.transfer_ref, res.transfer_result.written], ['RUN-1', 2]);
@@ -88,9 +70,9 @@ test('console API: a batch is staged, approved by another person, then transferr
     assert.equal((await t.call('POST', '/config', { op: 'publishMapping', args: ['SRC-LGA-UPLOAD', map.rows, 'test'] }, admin)).status, 200);
     assert.equal((await t.call('POST', `/batches/${b2.id}/transfer`, {}, op)).body.error.code, 'MAPPING_CHANGED');
     const hist = d.history.map((h) => h.action);
-    assert.deepEqual(hist, ['BATCH_SUBMITTED']);
+    assert.deepEqual(hist, ['BATCH_PENDING_APPROVAL', 'BATCH_TRANSFORMED', 'BATCH_LANDED', 'BATCH_RECEIVED']);
     const full = (await t.call('GET', `/batches/${b.id}`, null, op)).body.history.map((h) => h.action).reverse();
-    assert.deepEqual(full, ['BATCH_SUBMITTED', 'BATCH_APPROVED', 'BATCH_TRANSFERRED', 'BATCH_TRANSFER_RESULT']);
+    assert.deepEqual(full, ['BATCH_RECEIVED', 'BATCH_LANDED', 'BATCH_TRANSFORMED', 'BATCH_PENDING_APPROVAL', 'BATCH_APPROVED', 'BATCH_LOADING', 'BATCH_ACKNOWLEDGED']);
   } finally { await t.close(); }
 });
 
@@ -155,7 +137,7 @@ test('console in the browser: changes are saved to PostgreSQL and survive a relo
     await u.until(() => /Transfer (completed|processing)/.test(u.text()), 'transfer ran');
     for (let i = 0; i < 50 && !(await t.db.q('SELECT transfer_result FROM import_batch WHERE id = $1', [id])).rows[0].transfer_result; i++) await sleep(100);
     const saved = (await t.db.q('SELECT status, transfer_result FROM import_batch WHERE id = $1', [id])).rows[0];
-    assert.deepEqual([saved.status, saved.transfer_result.written], ['TRANSFERRED', 20]);
+    assert.deepEqual([saved.status, saved.transfer_result.written], ['ACKNOWLEDGED', 20]);
     // Admin renames a source; a reload (same tab, saved session) shows the new name.
     await u.signOut();
     u = boot();

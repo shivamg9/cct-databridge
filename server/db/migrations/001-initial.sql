@@ -1,14 +1,5 @@
--- DataBridge database (PostgreSQL 14+). Idempotent: safe to run on every start.
---
--- What is stored, and why:
---   configuration   app_user, source, mapping_version, destination      kept until changed (mappings are versioned)
---   staging         import_batch, batch_row                              batch summary kept; row values purged after
---                                                                        DATABRIDGE_STAGING_RETENTION_DAYS (default 30)
---   outbox          outbound_record, nsr_delivery                        records waiting to go to / sent to the NSIPA Registry
---   audit           audit_log                                            append-only (a trigger refuses UPDATE and DELETE)
---
--- DataBridge never compares a batch with earlier batches: staging rows are kept for review and audit only.
--- Matching people across batches and sources is the NSIPA Registry's job.
+-- 001: the tables DataBridge had before the server-side pipeline, all in the public schema. Idempotent, so it
+-- also runs on a database created by an earlier version. 002 moves these tables into the control schema.
 
 CREATE TABLE IF NOT EXISTS app_user (
   email          text PRIMARY KEY,

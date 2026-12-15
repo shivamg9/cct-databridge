@@ -50,9 +50,18 @@ spec:
             - name: DATABRIDGE_NSR_SUBMIT_KEY
               valueFrom:
                 secretKeyRef: { name: databridge-nsr-secrets, key: DATABRIDGE_NSR_SUBMIT_KEY, optional: true }
-          # Non-secret NSR webhook settings (webhook off by default).
+            # PostgreSQL and the encryption key for personal fields. Without DATABASE_URL there is no pipeline:
+            # the console runs as a demo in the browser and nothing can be sent.
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef: { name: databridge-db, key: DATABASE_URL, optional: true }
+            - name: DATABRIDGE_PII_KEY
+              valueFrom:
+                secretKeyRef: { name: databridge-db, key: DATABRIDGE_PII_KEY, optional: true }
+          # Non-secret settings: NSR webhook (off by default) and the pipeline.
           envFrom:
             - configMapRef: { name: databridge-nsr-config }
+            - configMapRef: { name: databridge-etl-config }
           readinessProbe:
             httpGet: { path: /api/v1/health, port: http }
             periodSeconds: 10

@@ -379,7 +379,7 @@
   function pageHome() {
     const rc = E.metrics({ range: 'all' }).reconciliation;
     const at = attentionTotals();
-    const waiting = batchesIn('AWAITING_APPROVAL').length;
+    const waiting = batchesIn('PENDING_APPROVAL').length;
     return html`
       ${head('Home', null, E.can('run.start') || !E.can('batch.approve') ? html`<button class="btn primary lg" data-act="nav" data-arg="ingest" ${dis('run.start')}>Data Imports</button>` : '')}
       ${E.can('batch.approve') && waiting ? html`<div class="callout info alert-row" role="status"><b>${num(waiting)} ${waiting === 1 ? 'batch is' : 'batches are'} awaiting approval.</b><button class="btn" data-act="approval-all">Review</button></div>` : ''}
@@ -491,12 +491,13 @@
   // Import batches: sent for approval, approved or returned, then transferred as a normal run
   // ---------------------------------------------------------------------------
   const batchesIn = (...st) => S.approvals.filter((b) => st.includes(b.status));
-  const batchLabel = (b) => (b.status === 'TRANSFERRED' ? (b.result ? T.simpleStatus(b.result.status) : { label: 'Processing', tone: 'info run' }) : { label: T.BATCH_STATUS[b.status][0], tone: T.BATCH_STATUS[b.status][1] });
+  const isSent = (b) => ['LOADING', 'RETURNED_FOR_REVIEW', 'ACKNOWLEDGED', 'LOADED', 'PARTIALLY_LOADED', 'RECONCILED'].includes(b.status);
+  const batchLabel = (b) => (isSent(b) ? (b.result ? T.simpleStatus(b.result.status) : { label: 'Processing', tone: 'info run' }) : { label: T.BATCH_STATUS[b.status][0], tone: T.BATCH_STATUS[b.status][1] });
   const batchPill = (b) => { const x = batchLabel(b); return html`<span class="pill ${x.tone}">${x.label}</span>`; };
   const fileName = (f) => f.safeName || f.name;
   const batchName = (b) => (b.file ? fileName(b.file) : b.sourceName);
   // Transfer history: batches not yet transferred, and every transfer (a transferred batch shows as its transfer).
-  const historyItems = () => newest(S.approvals.filter((b) => b.status !== 'TRANSFERRED' || !E.getRun(b.runId)).map((b) => ({ b, at: b.submittedAt })).concat(S.runs.map((run) => ({ run, at: run.createdAt }))), (x) => x.at);
+  const historyItems = () => newest(S.approvals.filter((b) => !isSent(b) || !E.getRun(b.runId)).map((b) => ({ b, at: b.submittedAt })).concat(S.runs.map((run) => ({ run, at: run.createdAt }))), (x) => x.at);
   const itemStatus = (x) => (x.b ? batchLabel(x.b).label : T.simpleStatus(runState(x.run)).label);
   const FILE_ICON = '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5M9 13h6M9 17h6"/></svg>';
   function historyList(items, key, sig) {
@@ -516,7 +517,7 @@
   function pageRuns() {
     const at = attentionTotals();
     const items = historyItems();
-    const waiting = batchesIn('AWAITING_APPROVAL'), returned = batchesIn('RETURNED');
+    const waiting = batchesIn('PENDING_APPROVAL'), returned = batchesIn('REJECTED');
     const list = UI.tstatus ? items.filter((x) => itemStatus(x) === UI.tstatus) : items;
     const views = [['list', 'All batches', items.length], ['approval', 'Awaiting approval', waiting.length], ['attention', 'Needs attention', at.total + returned.length]].concat(E.can('nsr.preview') ? [['nsr', 'Sent to NSIPA Registry', null]] : []);
     if (UI.tview === 'nsr' && !E.can('nsr.preview')) UI.tview = 'list';
@@ -539,17 +540,17 @@
     const c = b.counts;
     const run = b.runId ? E.getRun(b.runId) : null;
     let next = '';
-    if (b.status === 'AWAITING_APPROVAL' && E.can('batch.approve')) {
+    if (b.status === 'PENDING_APPROVAL' && E.can('batch.approve')) {
       next = b.submittedBy === S.user ? html`<div class="callout warn" role="status"><b>You sent this batch.</b><div>Another person must approve it.</div></div>`
         : html`<section class="panel"><header><h3>Review decision</h3></header><div class="body stack">
           <label class="field">Reason for returning this batch<textarea id="batch-reason" rows="3" maxlength="500" data-live data-bind="batchReason">${UI.batchReason}</textarea></label>
           <div class="btns"><button class="btn primary" data-act="batch-approve" data-arg="${b.id}">Approve batch</button><button class="btn" data-act="batch-return" data-arg="${b.id}" ${raw(UI.batchReason.trim() ? '' : 'disabled title="Enter the reason first."')}>Return for correction</button></div></div></section>`;
-    } else if (b.status === 'AWAITING_APPROVAL') next = html`<div class="callout info" role="status"><b>Sent for approval.</b><div>Nothing is transferred until an approver approves this batch.</div></div>`;
+    } else if (b.status === 'PENDING_APPROVAL') next = html`<div class="callout info" role="status"><b>Sent for approval.</b><div>Nothing is transferred until an approver approves this batch.</div></div>`;
     else if (b.status === 'APPROVED') next = html`<div class="callout ok" role="status"><b>Approved by ${b.decidedBy}, ${fmtTime(b.decidedAt, false)}.</b><div>${E.can('run.start') ? 'Ready to transfer.' : 'The operator can now transfer it.'}</div></div>
       ${E.can('run.start') ? html`${autoSendFields()}<div><button class="btn primary lg" data-act="batch-transfer" data-arg="${b.id}" ${dis('run.start')} ${raw(b.dry ? '' : 'disabled title="Loading the approved rows…"')}>Transfer to NSIPA Registry</button></div>` : ''}`;
-    else if (b.status === 'RETURNED') next = html`<div class="callout warn" role="status"><b>Returned for correction by ${b.decidedBy}, ${fmtTime(b.decidedAt, false)}.</b><div>${b.reason}</div><div class="small">Correct the file and import it again. This batch will not be transferred.</div></div>`;
+    else if (b.status === 'REJECTED') next = html`<div class="callout warn" role="status"><b>Returned for correction by ${b.decidedBy}, ${fmtTime(b.decidedAt, false)}.</b><div>${b.reason}</div><div class="small">Correct the file and import it again. This batch will not be transferred.</div></div>`;
     else if (run) next = html`${resultBox(simpleResult(run))}<div><button class="btn" data-act="run" data-arg="${run.id}">View Details</button></div>`;
-    else if (b.status === 'TRANSFERRED') next = html`<div class="callout ${b.result && T.simpleStatus(b.result.status).tone === 'good' ? 'ok' : 'info'} result" role="status"><b>${b.result ? b.result.label : 'Transferred'}</b><div>Transferred by ${b.transferredBy || '—'}, ${fmtTime(b.transferredAt, false)}.${b.result ? ` ${num(b.result.written)} of ${num(b.result.received)} records written.` : ''}</div></div>`;
+    else if (isSent(b)) next = html`<div class="callout ${b.result && T.simpleStatus(b.result.status).tone === 'good' ? 'ok' : 'info'} result" role="status"><b>${b.result ? b.result.label : 'Transferred'}</b><div>Transferred by ${b.transferredBy || '—'}, ${fmtTime(b.transferredAt, false)}.${b.result ? ` ${num(b.result.written)} of ${num(b.result.received)} records written.` : ''}</div></div>`;
     const hist = b.history || newest(S.audit.filter((a) => a.target === b.id), (a) => a.at);
     const tile = (v, l, tone) => html`<div class="tile" data-tone="${tone || ''}"><b>${num(v)}</b><span>${l}</span></div>`;
     return html`${head('Data Imports', null, null, null, { icon: ICON_IMPORT, sub: IMPORTS_SUB })}
@@ -599,7 +600,7 @@
     const rows = [['item', 'value', 'by', 'role', 'note'],
       ['batch', b.id], ['source', b.sourceName], ['file', batchName(b)], ['checksum_sha256', (b.file && b.file.checksum) || ''], ['mapping_version', b.mappingVersion], ['validation_run', b.dryRunRef],
       ['rows_uploaded', b.counts.received], ['passed_import_checks', b.counts.passed], ['rows_with_issues', b.counts.issues], ['excluded', b.counts.excluded],
-      ['status', b.status === 'TRANSFERRED' ? 'Transferred' : T.BATCH_STATUS[b.status][0]], ['transfer', b.runId || '']]
+      ['status', isSent(b) ? 'Transferred' : T.BATCH_STATUS[b.status][0]], ['transfer', b.runId || '']]
       .concat(hist.map((a) => [T.auditAction(a.action), new Date(a.at).toISOString(), a.actor, roleName(a.role), a.detail]))
       .concat(left.map((r) => ['not_transferred', r.sourceRecordId, '', '', recordIssue(r)]));
     return { name: `batch_${b.id}_audit.csv`, text: DB.toCsv(rows) };

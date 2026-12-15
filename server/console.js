@@ -7,10 +7,12 @@ const crypto = require('node:crypto');
 const SCHEMA = require('../prototype/schema.js');
 const DB = require('../prototype/engine.js');
 const { checkPassword } = require('./db.js');
+const { transition, created, TransitionError } = require('./etl/statuses.js');
+const { describeConfig } = require('./integrations/nsr/config.js');
 
 const SESSION_IDLE_MS = 8 * 3600 * 1000;
 const MAX_ROWS = 50000;
-const BATCH_STATUSES = ['AWAITING_APPROVAL', 'APPROVED', 'RETURNED', 'TRANSFERRED'];
+const REJECT_ROUTES = ['WRONG_FILE', 'BAD_VALUES', 'SUSPICIOUS_UPDATES'];
 // Engine operations the console may ask the server to apply, and the permission each needs.
 const CONFIG_OPS = { addSource: 'source.edit', updateSource: 'source.edit', setSourceEnabled: 'source.toggle', removeSource: 'source.edit', publishMapping: 'mapping.edit', updateDestination: 'destination.edit' };
 const ACTION = /^[A-Z][A-Z0-9_]{2,40}$/;
@@ -19,7 +21,7 @@ class ConsoleError extends Error { constructor(status, code, message) { super(me
 const can = (role, perm) => !!(DB.ROLES[role] && DB.ROLES[role].perms.includes(perm));
 const iso = (t) => (t ? new Date(t).toISOString() : null);
 
-function createConsole({ db, log }) {
+function createConsole({ db, log, settings, nsrCfg }) {
   const sessions = new Map();     // token -> { email, name, role, seen }
   const failures = new Map();     // email -> { n, until }: 5 wrong passwords lock the account for 5 minutes
 
@@ -93,8 +95,10 @@ function createConsole({ db, log }) {
     validation_ref: r.validation_ref, sim: r.sim || {}, status: r.status,
     counts: { received: r.rows_uploaded, passed: r.rows_passed, issues: r.rows_with_issues, excluded: r.rows_excluded },
     submitted_by: r.submitted_by, submitted_at: iso(r.submitted_at), decided_by: r.decided_by, decided_at: iso(r.decided_at), decision_reason: r.decision_reason || '',
+    reject_route: r.reject_route, stop_reason: r.stop_reason, parent_batch_id: r.parent_batch_id,
     transfer_ref: r.transfer_ref, transferred_by: r.transferred_by, transferred_at: iso(r.transferred_at), transfer_result: r.transfer_result,
   });
+  const actor = (s) => ({ actor: s.email, role: s.role, origin: 'console' });
   async function batchRow(t, id, lock) {
     const { rows } = await t(`SELECT * FROM import_batch WHERE id = $1${lock ? ' FOR UPDATE' : ''}`, [id]);
     if (!rows[0]) throw new ConsoleError(404, 'NOT_FOUND', 'Batch not found.');
@@ -123,16 +127,19 @@ function createConsole({ db, log }) {
       const f = b.file_meta || null;
       await t(`INSERT INTO import_batch (id, source_id, source_name, mode, file_name, file_checksum, file_meta, mapping_version, validation_ref, sim, status,
                 rows_uploaded, rows_passed, rows_with_issues, rows_excluded, submitted_by)
-               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'AWAITING_APPROVAL', $11, $12, $13, $14, $15)`,
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'RECEIVED', $11, $12, $13, $14, $15)`,
       [id, src.id, src.name, b.mode, f && (f.safeName || f.name), f && f.checksum, f && JSON.stringify(f), b.mapping_version, b.validation_ref || null, JSON.stringify(b.sim || {}), counts.received, counts.passed, counts.issues, counts.excluded, s.email]);
+      await created(db, t, id, actor(s), `${src.name} · ${counts.received} rows`);
       for (let i = 0; i < rows.length; i += 500) {
         const part = rows.slice(i, i + 500);
         await t(`INSERT INTO batch_row (batch_id, row_no, source_ref, status, raw, mapped, issues)
                  SELECT $1, x.row_no, x.source_ref, x.status, x.raw, x.mapped, x.issues FROM jsonb_to_recordset($2::jsonb) AS x(row_no int, source_ref text, status text, raw jsonb, mapped jsonb, issues jsonb)`,
         [id, JSON.stringify(part.map((r, k) => ({ row_no: i + k + 1, source_ref: String(r.source_ref || '').slice(0, 200), status: String(r.status || 'UNKNOWN').slice(0, 30), raw: r.raw || null, mapped: r.mapped || null, issues: r.issues || [] })))]);
       }
-      await db.audit({ actor: s.email, role: s.role, action: 'BATCH_SUBMITTED', target: id, detail: `${src.name} · ${counts.passed} of ${counts.received} records · validation ${b.validation_ref || '-'}` }, t);
-      return meta(await batchRow(t, id));
+      // The browser still ran the checks here, so the stages are recorded one after the other.
+      await transition(db, t, id, 'LANDED', actor(s));
+      await transition(db, t, id, 'TRANSFORMED', actor(s), { detail: `${counts.passed} of ${counts.received} records passed · validation ${b.validation_ref || '-'}` });
+      return meta(await transition(db, t, id, 'PENDING_APPROVAL', actor(s)));
     });
   }
 
@@ -147,23 +154,24 @@ function createConsole({ db, log }) {
     return { ...b, rows: rows.rows, mapping_rows: map.rows[0] ? map.rows[0].rows : [], history: hist };
   }
 
-  // Approve or return. Maker-checker and the state are checked inside one transaction.
+  // Approve or reject (RETURN is the earlier name for a rejection with bad values). Maker-checker and the state
+  // are checked inside one transaction.
   async function decide(s, id, b) {
     need(s, 'batch.approve');
     const decision = b && b.decision;
     const reason = String((b && b.reason) || '').trim().slice(0, 500);
-    if (!['APPROVE', 'RETURN'].includes(decision)) throw new ConsoleError(400, 'INVALID_REQUEST', 'Decision is APPROVE or RETURN.');
-    if (decision === 'RETURN' && !reason) throw new ConsoleError(422, 'REASON_REQUIRED', 'Enter the reason for returning this batch.');
+    if (!['APPROVE', 'REJECT', 'RETURN'].includes(decision)) throw new ConsoleError(400, 'INVALID_REQUEST', 'Decision is APPROVE or REJECT.');
+    const route = decision === 'APPROVE' ? null : (b.route || (decision === 'RETURN' ? 'BAD_VALUES' : null));
+    if (decision !== 'APPROVE' && !REJECT_ROUTES.includes(route)) throw new ConsoleError(400, 'INVALID_REQUEST', `Route is one of ${REJECT_ROUTES.join(', ')}.`);
+    if (decision !== 'APPROVE' && !reason) throw new ConsoleError(422, 'REASON_REQUIRED', 'Enter the reason for returning this batch.');
     return db.tx(async (t) => {
       const r = await batchRow(t, id, true);
-      if (r.status !== 'AWAITING_APPROVAL') throw new ConsoleError(409, 'ALREADY_DECIDED', 'This batch has already been decided.');
+      if (r.status !== 'PENDING_APPROVAL') throw new ConsoleError(409, 'ALREADY_DECIDED', 'This batch has already been decided.');
       if (r.submitted_by === s.email) {
         await db.audit({ actor: s.email, role: s.role, action: 'BATCH_APPROVAL_DENIED', target: id, outcome: 'DENIED', detail: 'The person who sent a batch cannot approve it' });
         throw new ConsoleError(403, 'SAME_PERSON', 'You sent this batch. Another person must approve it.');
       }
-      await t('UPDATE import_batch SET status = $2, decided_by = $3, decided_at = now(), decision_reason = $4 WHERE id = $1', [id, decision === 'APPROVE' ? 'APPROVED' : 'RETURNED', s.email, reason || null]);
-      await db.audit({ actor: s.email, role: s.role, action: decision === 'APPROVE' ? 'BATCH_APPROVED' : 'BATCH_RETURNED', target: id, detail: reason }, t);
-      return meta(await batchRow(t, id));
+      return meta(await transition(db, t, id, route ? 'REJECTED' : 'APPROVED', actor(s), { set: { decision_reason: reason || null, reject_route: route }, detail: reason }));
     });
   }
 
@@ -177,9 +185,7 @@ function createConsole({ db, log }) {
       const src = (await t('SELECT enabled, removed FROM source WHERE id = $1', [r.source_id])).rows[0];
       if (!src || !src.enabled || src.removed) throw new ConsoleError(422, 'SOURCE_UNAVAILABLE', 'This source is disabled or removed.');
       if ((await currentMapping(t, r.source_id)) !== r.mapping_version) throw new ConsoleError(409, 'MAPPING_CHANGED', 'The field mapping changed after approval. Import the file again.');
-      await t("UPDATE import_batch SET status = 'TRANSFERRED', transfer_ref = $2, transferred_by = $3, transferred_at = now() WHERE id = $1", [id, ref, s.email]);
-      await db.audit({ actor: s.email, role: s.role, action: 'BATCH_TRANSFERRED', target: id, detail: ref ? `Transfer ${ref}` : '' }, t);
-      return meta(await batchRow(t, id));
+      return meta(await transition(db, t, id, 'LOADING', actor(s), { set: { transfer_ref: ref, transferred_by: s.email, transferred_at: new Date() }, detail: ref ? `Transfer ${ref}` : '' }));
     });
   }
   async function result(s, id, b) {
@@ -188,12 +194,24 @@ function createConsole({ db, log }) {
     const res = { status: String(x.status || '').slice(0, 40), label: String(x.label || '').slice(0, 60), received: Number(x.received) || 0, written: Number(x.written) || 0, exceptions: Number(x.exceptions) || 0, pending: Number(x.pending) || 0 };
     return db.tx(async (t) => {
       const r = await batchRow(t, id, true);
-      if (r.status !== 'TRANSFERRED') throw new ConsoleError(409, 'NOT_TRANSFERRED', 'This batch has not been transferred.');
+      if (!r.transferred_at) throw new ConsoleError(409, 'NOT_TRANSFERRED', 'This batch has not been transferred.');
       const ref = String((b && b.transfer_ref) || '').slice(0, 80) || null;
       await t('UPDATE import_batch SET transfer_result = $2, transfer_ref = COALESCE($3, transfer_ref) WHERE id = $1', [id, JSON.stringify(res), ref]);
-      await db.audit({ actor: s.email, role: s.role, action: 'BATCH_TRANSFER_RESULT', target: id, detail: `${res.label}: ${res.written} of ${res.received} written` }, t);
+      const detail = `${res.label}: ${res.written} of ${res.received} written`;
+      if (r.status === 'LOADING') await transition(db, t, id, 'ACKNOWLEDGED', actor(s), { detail });
+      else await db.audit({ actor: s.email, role: s.role, action: 'BATCH_TRANSFER_RESULT', target: id, detail }, t);
       return meta(await batchRow(t, id));
     });
+  }
+
+  // ---- settings ---------------------------------------------------------------------------------
+  async function readSettings(s) { need(s, 'settings.edit'); return settings.describe(describeConfig(nsrCfg)); }
+  async function saveSettings(s, b) {
+    need(s, 'settings.edit');
+    const changes = b && b.changes;
+    if (!changes || typeof changes !== 'object' || Array.isArray(changes)) throw new ConsoleError(400, 'INVALID_REQUEST', 'Send { "changes": { setting: value } }.');
+    try { await settings.update(changes, actor(s)); } catch (e) { if (e.code) throw e; throw new ConsoleError(422, 'INVALID_SETTING', e.message); } // e.code: a database error
+    return readSettings(s);
   }
 
   async function bootstrap(s) {
@@ -221,6 +239,8 @@ function createConsole({ db, log }) {
     ['POST', /^\/logout$/, true, (s, b, p, q, req) => { sessions.delete((req.headers.authorization || '').slice(7)); return db.audit({ actor: s.email, role: s.role, action: 'LOGOUT', origin: 'server' }).then(() => ({ ok: true })); }],
     ['GET', /^\/bootstrap$/, true, (s) => bootstrap(s)],
     ['POST', /^\/config$/, true, (s, b) => configOp(s, b)],
+    ['GET', /^\/settings$/, true, (s) => readSettings(s)],
+    ['PUT', /^\/settings$/, true, (s, b) => saveSettings(s, b)],
     ['POST', /^\/audit$/, true, (s, b) => addAudit(s, b)],
     ['GET', /^\/audit$/, true, (s, b, p, q) => { need(s, 'audit.view'); return db.listAudit({ limit: Math.min(2000, Number(q.limit) || 500) }); }],
     ['POST', /^\/batches$/, true, (s, b) => submit(s, b)],
@@ -241,7 +261,7 @@ function createConsole({ db, log }) {
         const s = auth ? session(req) : null;
         return fn(s, body, sub.match(re).slice(1), Object.fromEntries(url.searchParams), req);
       }).then((out) => send(res, 200, out)).catch((e) => {
-        if (e instanceof ConsoleError) return fail(res, e.status, e.code, e.message);
+        if (e instanceof ConsoleError || e instanceof TransitionError) return fail(res, e.status, e.code, e.message);
         (log || console.error)(`${res.traceId} console error: ${e.stack || e.message}`);
         return fail(res, 500, 'INTERNAL_ERROR', 'Unexpected error; quote the trace ID when reporting it');
       });

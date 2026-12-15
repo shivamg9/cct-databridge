@@ -60,7 +60,7 @@ Two containers on one Compose network, and PostgreSQL:
 | `backend` | `node:22-alpine` | `node server/api.js --seed-demo`, demo mode | Compose network only; no host port |
 | PostgreSQL | your local server (or `docker-compose.postgres.yml`) | Configuration, import batches, users, outbox, deliveries, audit log | `DATABASE_URL_DOCKER` in `.env` |
 
-**What is saved.** With a database, sign-in, sources, field mappings, the destination, import batches (with every staged row), approvals, transfer results, the NSIPA outbox and deliveries, and the audit log are stored in PostgreSQL ([server/db/schema.sql](server/db/schema.sql)). A rename or a new mapping is there after a refresh and for every user. The pipeline steps themselves (parse, map, validate, transfer) still run in the browser on the approved rows; the demo transfer history before your first import is simulated.
+**What is saved.** With a database, sign-in, sources, field mappings, the destination, import batches (with every staged row), approvals, transfer results, the NSIPA outbox and deliveries, and the audit log are stored in PostgreSQL ([server/db/migrations/](server/db/migrations/)). A rename or a new mapping is there after a refresh and for every user. The pipeline steps themselves (parse, map, validate, transfer) still run in the browser on the approved rows; the demo transfer history before your first import is simulated.
 
 **One file at a time.** DataBridge checks each file on its own, including duplicates inside that file. It never compares a batch with earlier batches or other sources, and it sends every approved batch, even rows sent before. Finding the same person across batches is the NSIPA Registry's job.
 
@@ -121,7 +121,7 @@ docker compose down -v
 
 - Plain HTTP on localhost. There is no TLS, and the API key travels unencrypted (acceptable only on this machine).
 - One backend process. Sessions are held in its memory, so a restart signs everyone out. The record and delivery stores keep a copy in memory and write changes to PostgreSQL in the background.
-- Staged row values and outbox records are removed after `DATABRIDGE_STAGING_RETENTION_DAYS` (30). Batch counts, deliveries and the audit log stay; the audit log cannot be changed (a database trigger refuses it).
+- Staged row values are removed after `landing_retention_days` (30; a Platform Admin can change it). Batch counts, records, deliveries and the audit log stay; the audit log cannot be changed (a database trigger refuses it).
 - The console needs internet access for Excel parsing (SheetJS from cdnjs) and for the System Details diagrams (Mermaid). CSV uploads and demo files work offline.
 - No OpenG2P, NASSCO or state registry is contacted. Everything is synthetic.
 

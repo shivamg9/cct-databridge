@@ -352,7 +352,7 @@ test('approval: a batch is transferred only after another person approves it, an
   const dry = e.dryRun('SRC-LGA-UPLOAD', { mode: 'IMPORT', file });
   const runs = e.state.runs.length;
   const b = e.submitBatch('SRC-LGA-UPLOAD', { mode: 'IMPORT', file, dry });
-  assert.equal(b.status, 'AWAITING_APPROVAL');
+  assert.equal(b.status, 'PENDING_APPROVAL');
   assert.equal(e.state.runs.length, runs, 'nothing runs before approval');
   assert.throws(() => e.transferBatch(b.id), /approved/);
   assert.throws(() => e.decideBatch(b.id, 'APPROVE'), /permission: batch.approve/);
@@ -369,7 +369,7 @@ test('approval: a batch is transferred only after another person approves it, an
   const run = e.transferBatch(b.id);
   assert.equal(run.approvedBy, 'ap@x');
   assert.equal(run.batchId, b.id);
-  assert.equal(b.status, 'TRANSFERRED');
+  assert.equal(b.status, 'LOADED');
   e.runToCompletion(run);
   assert.equal(run.records.length, b.counts.received);
   assert.deepEqual(e.state.audit.filter((a) => a.target === b.id && a.outcome === 'SUCCESS').map((a) => a.action), ['BATCH_SUBMITTED', 'BATCH_APPROVED', 'BATCH_TRANSFERRED']);

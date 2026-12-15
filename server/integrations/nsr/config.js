@@ -93,4 +93,29 @@ function publicConfig(cfg) {
   };
 }
 
-module.exports = { nsrConfigFromEnv, publicConfig, DEFAULTS };
+// The same settings by environment name, for the read-only Settings panel.
+function describeConfig(cfg) {
+  const rows = [
+    ['NSR_WEBHOOK_ENABLED', 'Send to the NSIPA Registry', cfg.enabled],
+    ['NSR_WEBHOOK_BASE_URL', 'NSIPA Registry address', cfg.baseUrl],
+    ['NSR_WEBHOOK_DATA_MODEL', 'Data model', cfg.dataModel],
+    ['NSR_WEBHOOK_REGISTER_ID', 'Register ID', cfg.registerId],
+    ['NSR_WEBHOOK_INTAKE_FORM_ID', 'Intake form ID', cfg.intakeFormId],
+    ['NSR_WEBHOOK_PARTNER_ID', 'Partner ID', cfg.partnerId],
+    ['NSR_WEBHOOK_ALLOW_SYNTHETIC', 'Test records may be sent', cfg.allowSynthetic],
+    ['NSR_WEBHOOK_AUTO_SEND', 'Queue households without a preview', cfg.autoSend],
+    ['NSR_WEBHOOK_TIMEOUT_MS', 'Wait for an answer, in ms', cfg.timeoutMs],
+    ['NSR_WEBHOOK_MAX_RETRIES', 'Most retries', cfg.maxRetries],
+    ['NSR_WEBHOOK_RETRY_BASE_MS', 'First retry delay, in ms', cfg.retryBaseMs],
+    ['NSR_WEBHOOK_RETRY_MAX_MS', 'Longest retry delay, in ms', cfg.retryMaxMs],
+    ['NSR_WEBHOOK_WORKER_INTERVAL_MS', 'How often retries are looked for, in ms', cfg.workerIntervalMs],
+    ['NSR_WEBHOOK_MAX_BATCH_HOUSEHOLDS', 'Most households in a message', cfg.maxBatchHouseholds],
+    ['NSR_WEBHOOK_MAX_MEMBERS', 'Most members in a household', cfg.maxMembers],
+    ['NSR_WEBHOOK_MAX_BODY_BYTES', 'Largest message, in bytes', cfg.maxBodyBytes],
+    ['NSR_WEBHOOK_SIGNATURE', 'Signature', cfg.signature ? 'Set' : 'Not set'],
+    ['DATABRIDGE_NSR_SUBMIT_KEY', 'Submit key', cfg.submitKey ? 'Set' : 'Not set'],
+  ];
+  return rows.map(([key, label, value]) => ({ key, label, value }));
+}
+
+module.exports = { nsrConfigFromEnv, publicConfig, describeConfig, DEFAULTS };

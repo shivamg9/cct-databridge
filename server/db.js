@@ -36,7 +36,7 @@ const ms = (t) => (t ? new Date(t).getTime() : null);
 
 async function openDb(url, opts) {
   opts = opts || {};
-  const pool = new Pool({ connectionString: url, max: 10, idleTimeoutMillis: 30000, connectionTimeoutMillis: 8000 });
+  const pool = new Pool({ connectionString: url, max: opts.poolMax, options: '-c search_path=control,public', idleTimeoutMillis: 30000, connectionTimeoutMillis: 8000 });
   const log = opts.log || ((m) => console.log(m));
   const q = (text, params) => pool.query(text, params);
 
@@ -47,8 +47,32 @@ async function openDb(url, opts) {
     finally { c.release(); }
   }
 
+  // Runs the files in db/migrations that this database has not had yet, in name order, each in its own
+  // transaction. The advisory lock makes replicas that start together take turns.
   async function migrate() {
-    await q(fs.readFileSync(path.join(__dirname, 'db', 'schema.sql'), 'utf8'));
+    const dir = path.join(__dirname, 'db', 'migrations');
+    const c = await pool.connect();
+    try {
+      await c.query("SELECT pg_advisory_lock(hashtext('databridge-migrate'))");
+      await c.query('CREATE SCHEMA IF NOT EXISTS control');
+      await c.query('CREATE TABLE IF NOT EXISTS control.schema_migration (name text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())');
+      const done = new Set((await c.query('SELECT name FROM control.schema_migration')).rows.map((r) => r.name));
+      for (const name of fs.readdirSync(dir).filter((f) => f.endsWith('.sql')).sort()) {
+        if (done.has(name)) continue;
+        await c.query('BEGIN');
+        try {
+          // Migrations name their schemas; 001 is older than the schemas and creates everything in public.
+          await c.query('SET LOCAL search_path = public');
+          await c.query(fs.readFileSync(path.join(dir, name), 'utf8'));
+          await c.query('INSERT INTO control.schema_migration (name) VALUES ($1)', [name]);
+          await c.query('COMMIT');
+        } catch (e) { await c.query('ROLLBACK').catch(() => {}); e.message = `migration ${name}: ${e.message}`; throw e; }
+        log(`Database: applied migration ${name}`);
+      }
+    } finally {
+      await c.query("SELECT pg_advisory_unlock(hashtext('databridge-migrate'))").catch(() => {});
+      c.release();
+    }
   }
 
   // First start: demo accounts (demo mode only) and the configured sources, mappings and destination.
@@ -127,12 +151,12 @@ async function openDb(url, opts) {
   }
 
   // ---- retention ----------------------------------------------------------------------------------
-  // Staged row values and old outbox records are removed after the retention period; batch counts,
-  // deliveries and the audit log stay.
+  // Staged row values are removed after the retention period; batch counts, records, deliveries and the
+  // audit log stay.
   async function purge(days) {
-    const a = await q("DELETE FROM batch_row r USING import_batch b WHERE r.batch_id = b.id AND b.submitted_at < now() - make_interval(days => $1) AND b.status IN ('TRANSFERRED', 'RETURNED')", [days]);
-    const b = await q('DELETE FROM outbound_record WHERE updated_at < now() - make_interval(days => $1)', [days]);
-    return { rows: a.rowCount, records: b.rowCount };
+    const { rowCount } = await q(`DELETE FROM batch_row r USING import_batch b WHERE r.batch_id = b.id AND b.submitted_at < now() - make_interval(days => $1)
+      AND b.status IN ('REJECTED', 'ACKNOWLEDGED', 'LOADED', 'PARTIALLY_LOADED', 'RECONCILED', 'STOPPED')`, [days]);
+    return { rows: rowCount };
   }
 
   return { pool, q, tx, migrate, seed, loadConfig, upsertSource, upsertDestination, findUser, audit, listAudit, purge, close: () => pool.end() };

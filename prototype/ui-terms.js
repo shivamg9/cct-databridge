@@ -94,7 +94,7 @@
     'run.retry': 'retry records', 'run.reconcile': 'reconcile transfers', 'error.resolve': 'resolve exceptions',
     'payload.view': 'view source payloads', 'report.download': 'download reports', 'audit.view': 'view the audit log', 'security.view': 'view access control',
     'nsr.preview': 'check households for the NSIPA Registry', 'nsr.submit': 'send households to the NSIPA Registry',
-    'batch.approve': 'approve import batches',
+    'batch.approve': 'approve import batches', 'settings.edit': 'change settings',
   };
   const AUDIT_ACTIONS = {
     AUTHZ_DENIED: 'Access denied', ERROR_ACKNOWLEDGED: 'Exception reviewed', ROLE_SWITCHED: 'Role changed', RUN_STARTED: 'Transfer started', RUN_START_BLOCKED: 'Transfer blocked',
@@ -103,6 +103,9 @@
     MAPPING_PUBLISHED: 'Mapping published', DESTINATION_UPDATED: 'Destination updated', RAW_PAYLOAD_VIEWED: 'Payload viewed', REPORT_DOWNLOADED: 'Report downloaded',
     MATCH_REVIEWED: 'Duplicate reviewed',
     BATCH_SUBMITTED: 'Sent for approval', BATCH_APPROVED: 'Batch approved', BATCH_RETURNED: 'Batch returned', BATCH_TRANSFERRED: 'Batch transferred', BATCH_APPROVAL_DENIED: 'Approval refused',
+    BATCH_RECEIVED: 'File received', BATCH_LANDED: 'Rows stored', BATCH_TRANSFORMED: 'Checks finished', BATCH_PENDING_APPROVAL: 'Sent for approval', BATCH_REJECTED: 'Batch returned', BATCH_LOADING: 'Transfer started',
+    BATCH_RETURNED_FOR_REVIEW: 'Returned for review', BATCH_ACKNOWLEDGED: 'Received by NSIPA Registry', BATCH_LOADED: 'Saved in NSIPA Registry', BATCH_PARTIALLY_LOADED: 'Partly loaded', BATCH_RECONCILED: 'Batch reconciled', BATCH_STOPPED: 'Batch stopped',
+    BATCH_TRANSFER_RESULT: 'Transfer result saved', SETTING_CHANGED: 'Setting changed', LOGIN: 'Signed in', LOGOUT: 'Signed out', LOGIN_FAILED: 'Sign-in failed',
   };
   const auditAction = (a) => AUDIT_ACTIONS[a] || sentence(a);
   const OUTCOMES = { SUCCESS: ['Success', 'good'], DENIED: ['Denied', 'crit'], FAILED: ['Failed', 'serious'], BLOCKED: ['Blocked', 'serious'] };
@@ -225,8 +228,12 @@
     FAILED: ['Failed', 'crit'], BLOCKED: ['Failed', 'crit'], CANCELLED: ['Failed', 'crit'],
   };
   const SIMPLE_STATUSES = ['Completed', 'Processing', 'Needs Attention', 'Failed'];
-  // Import batches before they become transfers.
-  const BATCH_STATUS = { AWAITING_APPROVAL: ['Awaiting approval', 'info'], APPROVED: ['Approved', 'good'], RETURNED: ['Returned for correction', 'warn'] };
+  // The 13 batch statuses (server/etl/statuses.js), in pipeline order.
+  const BATCH_STATUS = {
+    RECEIVED: ['Received', 'info run'], LANDED: ['Checking', 'info run'], TRANSFORMED: ['Checked', 'info run'], PENDING_APPROVAL: ['Awaiting approval', 'info'], APPROVED: ['Approved', 'good'], REJECTED: ['Returned for correction', 'warn'],
+    LOADING: ['Sending', 'info run'], RETURNED_FOR_REVIEW: ['Review needed', 'warn'], ACKNOWLEDGED: ['Received by NSIPA Registry', 'good'], LOADED: ['Loaded', 'good'], PARTIALLY_LOADED: ['Partly loaded', 'warn'],
+    RECONCILED: ['Reconciled', 'good'], STOPPED: ['Stopped', 'crit'],
+  };
   const BATCH_STATUSES = Object.values(BATCH_STATUS).map(([l]) => l);
   const simpleStatus = (s) => { const [label, tone] = SIMPLE_STATUS[s] || ['Needs Attention', 'warn']; return { label, tone }; };
 

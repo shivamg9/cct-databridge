@@ -161,6 +161,7 @@
     ['nsr.preview', 'Check households and view NSIPA Registry deliveries'],
     ['nsr.submit', 'Send households to the NSIPA Registry'],
     ['batch.approve', 'Approve or return import batches'],
+    ['settings.edit', 'View and change pipeline settings'],
   ];
 
   // Three roles. Platform Admin holds every permission; Operator imports records and sends them to the
@@ -1429,7 +1430,7 @@
         id: o.id || `BAT-${dayKey(state.now).replace(/-/g, '')}-${pad(state.approvals.length + 1, 3)}`, sourceId, sourceName: s.name, mode: o.mode, file: o.file || null, sim: o.sim || {},
         dry, dryRunRef: dry.dryRunId, mappingVersion: dry.mappingVersion,
         counts: { received: dry.records.length, passed, issues, excluded: dry.records.length - passed - issues },
-        status: 'AWAITING_APPROVAL', submittedBy: state.user, submittedAt: state.now, decidedBy: null, decidedAt: null, reason: '', runId: null,
+        status: 'PENDING_APPROVAL', submittedBy: state.user, submittedAt: state.now, decidedBy: null, decidedAt: null, reason: '', runId: null,
       };
       state.approvals.push(b);
       audit('BATCH_SUBMITTED', b.id, 'SUCCESS', `${s.name} · ${passed} of ${b.counts.received} records · validation ${dry.dryRunId}`);
@@ -1439,14 +1440,14 @@
       authz('batch.approve', id);
       const b = getBatch(id);
       if (!b) throw new Error('Batch not found.');
-      if (b.status !== 'AWAITING_APPROVAL') throw new Error('This batch has already been decided.');
+      if (b.status !== 'PENDING_APPROVAL') throw new Error('This batch has already been decided.');
       if (b.submittedBy === state.user) {
         audit('BATCH_APPROVAL_DENIED', id, 'DENIED', 'The person who sent a batch cannot approve it');
         throw new Error('You sent this batch. Another person must approve it.');
       }
       const why = String(reason || '').trim();
       if (decision === 'RETURN' && !why) throw new Error('Enter the reason for returning this batch.');
-      Object.assign(b, { status: decision === 'APPROVE' ? 'APPROVED' : 'RETURNED', decidedBy: state.user, decidedAt: state.now, reason: why });
+      Object.assign(b, { status: decision === 'APPROVE' ? 'APPROVED' : 'REJECTED', decidedBy: state.user, decidedAt: state.now, reason: why });
       audit(decision === 'APPROVE' ? 'BATCH_APPROVED' : 'BATCH_RETURNED', id, 'SUCCESS', why);
       return b;
     }
@@ -1462,7 +1463,7 @@
       const file = b.mode === 'IMPORT' ? { ...(b.file || {}), text: null, rows: [headers].concat(raws.map((o) => headers.map((h) => (o[h] === undefined ? '' : o[h])))) } : null;
       const run = startRun(b.sourceId, { mode: b.mode, sim: { ...b.sim }, file, staged: b.mode === 'API' ? raws : null, approvedBy: b.decidedBy, dryRunRef: b.dryRunRef });
       if (run.blocked) return run;
-      Object.assign(b, { status: 'TRANSFERRED', runId: run.id });
+      Object.assign(b, { status: 'LOADED', runId: run.id });
       run.batchId = b.id;
       run.auditIds.push(audit('BATCH_TRANSFERRED', id, 'SUCCESS', `Transfer ${run.id}`));
       return run;

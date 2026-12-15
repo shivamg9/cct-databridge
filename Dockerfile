@@ -9,6 +9,7 @@ COPY package.json package-lock.json ./
 RUN npm ci --omit=dev --no-audit --no-fund && npm cache clean --force
 COPY server/api.js server/records.js server/console.js server/db.js ./server/
 COPY server/db ./server/db/
+COPY server/etl ./server/etl/
 COPY server/integrations ./server/integrations/
 COPY prototype/engine.js prototype/schema.js ./prototype/
 

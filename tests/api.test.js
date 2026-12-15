@@ -170,7 +170,7 @@ test('demo mode is the default and integration mode refuses unsafe settings', ()
   assert.throws(() => configFromEnv({ DATABRIDGE_MODE: 'integration', DATABRIDGE_API_KEY: 'k' }, ['--seed-demo']), /demo mode only/);
   assert.throws(() => configFromEnv({ DATABRIDGE_API_KEY: 'same', DATABRIDGE_FULL_ACCESS_KEY: 'same' }), /must differ/);
   assert.throws(() => configFromEnv({ DATABRIDGE_MODE: 'production' }), /DATABRIDGE_MODE/);
-  const integ = configFromEnv({ DATABRIDGE_MODE: 'integration', DATABRIDGE_API_KEY: 'k', HOST: '0.0.0.0' });
+  const integ = configFromEnv({ DATABRIDGE_MODE: 'integration', DATABRIDGE_API_KEY: 'k', DATABRIDGE_PII_KEY: 'p'.repeat(32), HOST: '0.0.0.0' });
   assert.match(integ.dataFile, /integration-records\.json$/, 'integration data is kept apart from demo data');
 });
 

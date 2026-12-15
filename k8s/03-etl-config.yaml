@@ -1,0 +1,46 @@
+# Pipeline settings (not secret). What each one does is in .env.example; an empty value means the default there.
+# Business settings (the second group) can also be changed by a Platform Admin under Settings, which wins over this.
+# DATABRIDGE_PII_KEY and DATABASE_URL are secrets: see 10-backend.yaml.
+# After changing this ConfigMap: k -n cct-databridge rollout restart deploy/databridge-backend
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: databridge-etl-config
+  namespace: cct-databridge
+data:
+  # ---- server ----
+  DATABRIDGE_FILE_STORE: "fs"                                  # Where uploaded files are kept
+  DATABRIDGE_FILE_STORE_PATH: "/data/files"                    # Folder for uploaded files
+  DATABRIDGE_UPLOAD_MAX_BYTES: "209715200"                     # Largest upload, in bytes
+  DATABRIDGE_UPLOAD_MAX_ROWS: "1000000"                        # Most rows in one file
+  DATABRIDGE_UPLOAD_TYPES: "csv,xlsx"                          # File types accepted
+  DATABRIDGE_XLSX_MAX_UNPACKED_BYTES: "2147483648"             # Largest unpacked Excel content, in bytes (stops ZIP bombs)
+  DATABRIDGE_XLSX_MAX_STRINGS_BYTES: "67108864"                # Largest Excel shared-text table held in memory, in bytes
+  DATABRIDGE_WORKER_ENABLED: "true"                            # Run background jobs in this process
+  DATABRIDGE_WORKER_POLL_MS: "2000"                            # How often workers look for jobs, in ms
+  DATABRIDGE_WORKER_CONCURRENCY: "2"                           # Jobs run at the same time, per process
+  DATABRIDGE_JOB_LEASE_MS: "300000"                            # Time without a sign of life before another worker takes a job, in ms
+  DATABRIDGE_JOB_MAX_ATTEMPTS: "3"                             # Times a failing job is tried
+  DATABRIDGE_TRANSFORM_CHUNK_ROWS: "2000"                      # Rows checked at a time
+  DATABRIDGE_DB_WRITE_CHUNK_ROWS: "1000"                       # Rows written at a time
+  DATABRIDGE_DB_POOL_MAX: "10"                                 # Most database connections, per process
+  DATABRIDGE_PURGE_INTERVAL_HOURS: "24"                        # Hours between retention runs
+  DATABRIDGE_PURGE_AT: ""                                      # Daily retention run at HH:MM server time; overrides the interval
+  DATABRIDGE_UI_POLL_MS: "2000"                                # How often the batch page refreshes, in ms
+  DATABRIDGE_PII_FIELDS: ""                                    # Fields encrypted in staging (empty: every field marked High)
+  NSR_SEND_CONCURRENCY: "4"                                    # Messages sent to the NSIPA Registry at the same time, per process
+  NSR_SEND_RATE_PER_SEC: "0"                                   # Most messages per second, per process (0 = no limit)
+  NSR_COMMIT_CHECK: "none"                                     # How a save in the NSIPA Registry is confirmed (method still open)
+  NSR_COMMIT_CHECK_INTERVAL_MS: "60000"                        # Time between save checks, in ms (poll only)
+  # ---- defaults for business settings ----
+  DATABRIDGE_HOLD_THRESHOLD_PCT: "20"                          # Stop a file when more than this share of its households is held (%)
+  DATABRIDGE_LANDING_RETENTION_DAYS: "30"                      # Days to keep rows as received
+  DATABRIDGE_REJECTS_RETENTION_DAYS: "90"                      # Days to keep held households
+  DATABRIDGE_STAGING_RETENTION_AFTER_RECONCILE_DAYS: "7"       # Days to keep staged households after reconciliation
+  DATABRIDGE_FILE_RETENTION_DAYS: ""                           # Days to keep uploaded files (empty: same as rows as received)
+  DATABRIDGE_REPEAT_FILE_CHECK: "true"                         # Stop a file that was already uploaded
+  DATABRIDGE_NO_NIN_MATCH_FIELDS: "given_name,family_name,birth_date,lga_id" # Fields compared when a person has no NIN
+  DATABRIDGE_APPROVER_SAMPLE_SIZE: "20"                        # Masked rows shown to the approver
+  DATABRIDGE_PUSH_API_MODE: "batch"                            # Records pushed through the API: into a batch for approval, or refused
+  DATABRIDGE_API_BATCH_IDLE_MINUTES: "5"                       # Close a batch of pushed records after this many quiet minutes
+  DATABRIDGE_API_BATCH_MAX_ROWS: "1000"                        # Close a batch of pushed records at this many rows
