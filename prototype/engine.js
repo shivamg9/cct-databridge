@@ -116,6 +116,12 @@
   }
   const toCsv = (rows) => rows.map((r) => r.map(csvCell).join(',')).join('\r\n') + '\r\n';
 
+  // First step of Transform: the same clean-up for every cell. Removes control and zero-width characters, joins
+  // composed accents, trims, and undoes the apostrophe csvCell() puts before = + - @ (a downloaded rejects file
+  // that is uploaded again). A formula stays a formula, so validation still refuses it.
+  const cleanCell = (v) => (typeof v !== 'string' ? v : v.normalize('NFC').replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\u200b-\u200d\u2060\ufeff]/g, '').trim().replace(/^'(?=[=+\-@])/, ''));
+  const cleanRow = (row) => Object.fromEntries(Object.entries(row).map(([k, v]) => [k, cleanCell(v)]));
+
   const looksLikeFormula = (v) => typeof v === 'string' && /^[=+\-@]/.test(v.trim()) && !/^[+-]?\d/.test(v.trim());
 
   // ---------------------------------------------------------------------------
@@ -1035,8 +1041,8 @@
         let failed = 0;
         const s = getSource(run.sourceId);
         for (const r of run.records) {
-          const res = applyMapping(run.mappingRows, r.raw);
-          r.canonical = derive(res.out, r, s, run);
+          const res = applyMapping(run.mappingRows, cleanRow(r.raw));
+          r.canonical = deriveRow(res.out, r, s);
           r.transform = { status: res.issues.length ? 'FAILED' : 'OK', issues: res.issues };
           r.times.mappedAt = state.now;
           if (res.issues.length) failed++;
@@ -1084,6 +1090,10 @@
           // Only this file is checked. Matching against earlier batches or other sources is the NSIPA Registry's job.
           r.dedup = { status: 'UNIQUE', matchedWith: null, rule: 'no duplicate in this file (NIN / name+DOB+sex+household)', reviewDecision: null };
         }
+        // Household name and size count only the members that go on.
+        const households = new Map();
+        for (const r of run.records.filter(isDeliverable)) { const k = r.canonical.nsr_household_serial; if (!households.has(k)) households.set(k, []); households.get(k).push(r.canonical); }
+        for (const members of households.values()) deriveHousehold(members);
         st.inCount = run.records.filter((r) => r.validation.status === 'VALID').length;
         st.outCount = st.inCount - dup; st.failCount = dup;
         st.note = `${dup} duplicate(s) in this file; earlier batches are not checked (the NSIPA Registry de-duplicates)`;
@@ -1136,7 +1146,8 @@
       },
     };
 
-    function derive(out, rec, source, run) {
+    // Values that follow from one row. rec.geo gets the location details the console shows.
+    function deriveRow(out, rec, source) {
       const c = { ...out };
       c.record_status = 'ACTIVE';
       c.country_code = 'NG';
@@ -1145,15 +1156,6 @@
       if (c.relationship_to_head !== undefined) c.is_household_head = c.relationship_to_head === '1';
       if (c.lga_id && c.ward) c.geo_lowest_level_value_id = `${c.lga_id}/${String(c.ward).replace(/\s+/g, '-').toUpperCase()}`;
       if (c.state_id) c.geo_code_hierarchy_json = JSON.stringify({ country: 'NG', state: c.state_id, lga: c.lga_id, ward: c.ward });
-      // household_name and member_count are derived per household across the batch
-      if (run) {
-        const hh = c.nsr_household_serial;
-        const members = run.records.filter((r) => r.canonical && r.canonical.nsr_household_serial === hh);
-        const head = members.find((r) => r.canonical.relationship_to_head === '1') || (c.relationship_to_head === '1' ? { canonical: c } : null);
-        if (head) c.household_name = [head.canonical.given_name, head.canonical.family_name].filter(Boolean).join(' ');
-        c.member_count = members.length + 1;
-        members.forEach((r) => { r.canonical.member_count = c.member_count; if (c.household_name) r.canonical.household_name = c.household_name; });
-      }
       if (!isBlank(c.latitude) && !isBlank(c.longitude)) {
         c.latitude = Number(c.latitude); c.longitude = Number(c.longitude);
         if (!isBlank(c.accuracy_m)) c.accuracy_m = Number(c.accuracy_m);
@@ -1166,6 +1168,14 @@
         c.coordinate_verified = false;
       }
       return c;
+    }
+
+    // Values that follow from the whole household. members: its canonical records, without failed or duplicate rows.
+    function deriveHousehold(members) {
+      const head = members.find((c) => c.relationship_to_head === '1');
+      const name = head && [head.given_name, head.family_name].filter(Boolean).join(' ');
+      for (const c of members) { c.member_count = members.length; if (name) c.household_name = name; }
+      return members;
     }
 
     const isDeliverable = (r) => r.validation.status === 'VALID' && ['UNIQUE', 'UPDATE', 'APPROVED_NEW'].includes(r.dedup.status);
@@ -1690,7 +1700,7 @@
     return {
       state, schema, can, setRole, onAudit, getSource, getRun, findRecord, runStatus, classify,
       addSource, updateSource, updateDestination, setSourceEnabled, removeSource, sourceDependencies, testConnection, checkOutboundUrl,
-      sourceFieldsFor, validateMapping, publishMapping, testMapping, applyMapping, validateCanonical,
+      sourceFieldsFor, validateMapping, publishMapping, testMapping, applyMapping, validateCanonical, deriveRow, deriveHousehold,
       validateUpload, checkHeaders, sampleFile, parseCsv,
       startRun, stepRun, runToCompletion, dryRun, advanceClock, getBatch, submitBatch, decideBatch, transferBatch, retryRecords, reconcileRun, resolveReview, resolveError,
       viewRawPayload, metrics, analytics, reconcileSummary, filterRuns, runReport, lineage, backoffMs, countPrimary,
@@ -1760,5 +1770,5 @@
     return out;
   }
 
-  return { createEngine, seedDemo, backendRecord, SCENARIOS, ERROR_TAXONOMY, ROLES, RETIRED_ROLES, normalizeRole, PERMISSIONS, TRANSFORMS, sha256, parseCsv, csvCell, toCsv, mulberry32 };
+  return { createEngine, seedDemo, backendRecord, cleanRow, SCENARIOS, ERROR_TAXONOMY, ROLES, RETIRED_ROLES, normalizeRole, PERMISSIONS, TRANSFORMS, sha256, parseCsv, csvCell, toCsv, mulberry32 };
 });

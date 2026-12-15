@@ -131,8 +131,9 @@ test('migration: an existing database moves to the new schemas and statuses; run
   });
   try {
     const got = Object.fromEntries((await db.q('SELECT id, status, decided_by FROM control.import_batch')).rows.map((r) => [r.id, [r.status, r.decided_by]]));
-    assert.deepEqual(got, { A: ['PENDING_APPROVAL', null], B: ['PENDING_APPROVAL', null], C: ['REJECTED', 'ap@x'], D: ['LOADED', 'ap@x'] });
-    assert.match((await db.q("SELECT detail FROM control.audit_log WHERE target = 'B'")).rows[0].detail, /withdrawn on upgrade/);
+    assert.deepEqual(got, { A: ['RECEIVED', null], B: ['RECEIVED', null], C: ['REJECTED', 'ap@x'], D: ['LOADED', 'ap@x'] });
+    // A and B wait for approval again: the server checks them first (see etl-transform.test.js).
+    assert.match((await db.q("SELECT detail FROM control.audit_log WHERE target = 'B' ORDER BY id")).rows[0].detail, /withdrawn on upgrade/);
     assert.equal((await db.q('SELECT count(*)::int AS n FROM control.outbound_record')).rows[0].n, 1, 'records are kept');
     await assert.rejects(db.q("UPDATE control.audit_log SET actor = 'x'"), /append-only/, 'the trigger moved with its table');
     await Promise.all([db.migrate(), db.migrate()]);

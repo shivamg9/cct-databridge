@@ -4,11 +4,13 @@ const { createCrypto } = require('./crypto.js');
 const { createFileStore } = require('./file-store.js');
 const { createJobs } = require('./jobs.js');
 const { createExtract } = require('./extract.js');
+const { createTransform } = require('./transform.js');
+const { createReview } = require('./review.js');
 const { transition, stageEvent, isAllowed } = require('./statuses.js');
 
 const SYSTEM = { actor: 'system', origin: 'server' };
 
-function createPipeline({ db, settings, mode, log }) {
+function createPipeline({ db, settings, mode, nsr, log }) {
   const say = log || ((m) => console.log(m));
   const { infra } = settings;
   const crypt = createCrypto(infra.DATABRIDGE_PII_KEY, infra.DATABRIDGE_PII_FIELDS);
@@ -25,11 +27,13 @@ function createPipeline({ db, settings, mode, log }) {
     db, infra, handlers, log: say, onStop: stopBatch,
     onFailed: (t, job) => stopBatch(t, job, 'This batch could not be processed because of a server error. Upload the file again, or ask an administrator.'),
   });
-  const ctx = { db, settings, crypt, files, jobs, mode, log: say };
+  const ctx = { db, settings, crypt, files, jobs, mode, nsr, log: say };
   const extract = createExtract(ctx);
-  Object.assign(handlers, { LAND: extract.landFile });
+  const transform = createTransform(ctx, extract);
+  const review = createReview(ctx);
+  Object.assign(handlers, { LAND: extract.landFile, TRANSFORM: transform.run });
 
-  return { ...ctx, extract, start: jobs.start, stop: jobs.stop };
+  return { ...ctx, extract, transform, review, prepare: transform.adoptBrowserBatches, start: jobs.start, stop: jobs.stop };
 }
 
 module.exports = { createPipeline };

@@ -51,7 +51,7 @@ async function startServer(env, opts) {
     for (let i = 0; i < 600; i++) {
       const b = (await cfg.db.q('SELECT * FROM control.import_batch WHERE id = $1', [id])).rows[0];
       if (statuses.includes(b.status)) return b;
-      if (b.status === 'STOPPED') throw new Error(`${id} stopped: ${b.stop_reason}`);
+      if (b.status === 'STOPPED') throw new Error(`${id} stopped: ${b.stop_reason} ${(await cfg.db.q('SELECT last_error FROM control.job WHERE batch_id = $1 AND last_error IS NOT NULL', [id])).rows.map((j) => j.last_error)}`);
       await new Promise((ok) => setTimeout(ok, 50));
     }
     throw new Error(`${id} did not reach ${statuses}: ${JSON.stringify((await cfg.db.q('SELECT status, (SELECT json_agg(j) FROM control.job j WHERE batch_id = b.id) AS jobs FROM control.import_batch b WHERE id = $1', [id])).rows[0])}`);

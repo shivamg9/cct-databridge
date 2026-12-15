@@ -27,7 +27,7 @@ async function configuredEngine(db) {
   return e;
 }
 
-function createExtract({ db, settings, crypt, files, jobs, mode, log }) {
+function createExtract({ db, settings, crypt, files, jobs, mode }) {
   const { infra } = settings;
 
   // ---- batches and rows -----------------------------------------------------------------------
@@ -196,6 +196,26 @@ function createExtract({ db, settings, crypt, files, jobs, mode, log }) {
     jobs.kick();
     return id;
   }
+  // Rows read by the caller: [{ raw: { column: value } }]. Anything else in them (a status, mapped values) is ignored.
+  async function submitRows(b, who) {
+    const raws = b.rows.map((r) => (r && r.raw && typeof r.raw === 'object' && !Array.isArray(r.raw) ? r.raw : null));
+    if (raws.includes(null)) throw new EtlError(400, 'INVALID_REQUEST', 'Each row needs "raw": the values as received.');
+    const checksum = crypto.createHash('sha256').update(JSON.stringify(raws)).digest('hex');
+    const engine = await configuredEngine(db);
+    const id = await db.tx(async (t) => {
+      const src = await usableSource(t, String(b.source_id || ''));
+      if (b.mapping_version !== undefined && b.mapping_version !== src.mapping_version) throw new EtlError(409, 'MAPPING_CHANGED', 'The field mapping changed. Validate the file again.');
+      const earlier = await earlierUpload(t, checksum);
+      const name = b.file_meta && b.file_meta.name ? engine.validateUpload({ name: b.file_meta.name, size: 1 }).safeName : null;
+      const bid = await newBatch(t, { sourceId: src.id, sourceName: src.name, mode: b.mode, origin: b.mode === 'API' ? 'API_SOURCE' : 'UPLOAD', fileName: name, checksum, mappingVersion: src.mapping_version,
+        fileMeta: name ? { name, safeName: name, size: Number(b.file_meta.size) || null, checksum } : null }, who, `${src.name} · ${raws.length} rows`);
+      if (earlier) { const why = repeatMessage(earlier); await transition(db, t, bid, 'STOPPED', SYSTEM, { set: { stop_reason: why }, detail: why }); } else await landObjects(t, bid, src.id, engine, raws, checksum);
+      return bid;
+    });
+    jobs.kick();
+    return id;
+  }
+
   // Rows that arrive as objects (column -> value): stored as cells, like a file.
   async function landObjects(t, id, sourceId, engine, objects, checksum) {
     const columns = [...new Set(objects.flatMap((o) => Object.keys(o)))];
@@ -259,7 +279,7 @@ function createExtract({ db, settings, crypt, files, jobs, mode, log }) {
     return again === null ? undefined : { againMs: again };
   }
 
-  return { receiveUpload, pullSource, push, landFile, newBatch, landObjects, usableSource, earlierUpload, repeatMessage, checkParent, configuredEngine: () => configuredEngine(db), log };
+  return { receiveUpload, pullSource, push, submitRows, landFile, landObjects, configuredEngine: () => configuredEngine(db) };
 }
 
 module.exports = { createExtract, configuredEngine };

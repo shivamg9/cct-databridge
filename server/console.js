@@ -7,7 +7,7 @@ const crypto = require('node:crypto');
 const SCHEMA = require('../prototype/schema.js');
 const DB = require('../prototype/engine.js');
 const { checkPassword } = require('./db.js');
-const { transition, created, TransitionError } = require('./etl/statuses.js');
+const { transition, TransitionError } = require('./etl/statuses.js');
 const { EtlError } = require('./etl/errors.js');
 const { describeConfig } = require('./integrations/nsr/config.js');
 
@@ -110,38 +110,14 @@ function createConsole({ db, log, settings, nsrCfg, pipeline }) {
     return rows[0].v;
   }
 
-  // The operator sends a validated batch for approval. Counts are recomputed here from the rows.
+  // Rows the caller has already read from a file. Only the values as received count: the server checks them itself,
+  // and a status or a mapped value in the request is ignored.
   async function submit(s, b) {
     need(s, 'run.start');
     const rows = Array.isArray(b.rows) ? b.rows : [];
-    if (!rows.length || rows.length > MAX_ROWS) throw new ConsoleError(400, 'INVALID_REQUEST', `A batch has 1 to ${MAX_ROWS} rows.`);
-    const counts = { received: rows.length, passed: 0, issues: 0, excluded: 0 };
-    for (const r of rows) { if (r.status === 'ACCEPTED') counts.passed++; else if (r.status === 'INVALID') counts.issues++; else counts.excluded++; }
-    if (!counts.passed) throw new ConsoleError(422, 'NO_VALID_ROWS', 'No valid records to send for approval.');
+    if (!rows.length || rows.length > MAX_ROWS) throw new ConsoleError(400, 'INVALID_REQUEST', `A batch has 1 to ${MAX_ROWS} rows. Upload larger files.`);
     if (!['IMPORT', 'API'].includes(b.mode)) throw new ConsoleError(400, 'INVALID_REQUEST', 'Unknown method.');
-    return db.tx(async (t) => {
-      const src = (await t('SELECT * FROM source WHERE id = $1', [b.source_id])).rows[0];
-      if (!src || src.removed || !src.enabled) throw new ConsoleError(422, 'SOURCE_UNAVAILABLE', 'This source is disabled or removed.');
-      if ((await currentMapping(t, src.id)) !== b.mapping_version) throw new ConsoleError(409, 'MAPPING_CHANGED', 'The field mapping changed. Validate the file again.');
-      const n = (await t("SELECT nextval('import_batch_seq') AS n")).rows[0].n;
-      const id = `BAT-${new Date().toISOString().slice(0, 10).replace(/-/g, '')}-${String(n).padStart(4, '0')}`;
-      const f = b.file_meta || null;
-      await t(`INSERT INTO import_batch (id, source_id, source_name, mode, file_name, file_checksum, file_meta, mapping_version, validation_ref, sim, status,
-                rows_uploaded, rows_passed, rows_with_issues, rows_excluded, submitted_by)
-               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'RECEIVED', $11, $12, $13, $14, $15)`,
-      [id, src.id, src.name, b.mode, f && (f.safeName || f.name), f && f.checksum, f && JSON.stringify(f), b.mapping_version, b.validation_ref || null, JSON.stringify(b.sim || {}), counts.received, counts.passed, counts.issues, counts.excluded, s.email]);
-      await created(db, t, id, actor(s), `${src.name} · ${counts.received} rows`);
-      for (let i = 0; i < rows.length; i += 500) {
-        const part = rows.slice(i, i + 500);
-        await t(`INSERT INTO batch_row (batch_id, row_no, source_ref, status, raw, mapped, issues)
-                 SELECT $1, x.row_no, x.source_ref, x.status, x.raw, x.mapped, x.issues FROM jsonb_to_recordset($2::jsonb) AS x(row_no int, source_ref text, status text, raw jsonb, mapped jsonb, issues jsonb)`,
-        [id, JSON.stringify(part.map((r, k) => ({ row_no: i + k + 1, source_ref: String(r.source_ref || '').slice(0, 200), status: String(r.status || 'UNKNOWN').slice(0, 30), raw: r.raw || null, mapped: r.mapped || null, issues: r.issues || [] })))]);
-      }
-      // The browser still ran the checks here, so the stages are recorded one after the other.
-      await transition(db, t, id, 'LANDED', actor(s));
-      await transition(db, t, id, 'TRANSFORMED', actor(s), { detail: `${counts.passed} of ${counts.received} records passed · validation ${b.validation_ref || '-'}` });
-      return meta(await transition(db, t, id, 'PENDING_APPROVAL', actor(s)));
-    });
+    return meta(await batchRow(db.q, await pipeline.extract.submitRows(b, actor(s))));
   }
 
   // A file as multipart/form-data, or a pull from an API source. Both return the new batch at once.
@@ -158,11 +134,11 @@ function createConsole({ db, log, settings, nsrCfg, pipeline }) {
     if (!['run.start', 'batch.approve', 'report.download'].some((p) => can(s.role, p))) need(s, 'batch.approve');
     const b = meta(await batchRow(db.q, id));
     const [rows, map, hist] = await Promise.all([
-      db.q('SELECT row_no, source_ref, status, raw, mapped, issues FROM batch_row WHERE batch_id = $1 ORDER BY row_no', [id]),
+      pipeline.review.sample(id),
       db.q('SELECT rows FROM mapping_version WHERE source_id = $1 AND version = $2', [b.source_id, b.mapping_version]),
       db.listAudit({ target: id }),
     ]);
-    return { ...b, rows: rows.rows, mapping_rows: map.rows[0] ? map.rows[0].rows : [], history: hist };
+    return { ...b, rows, mapping_rows: map.rows[0] ? map.rows[0].rows : [], history: hist };
   }
 
   // Approve or reject (RETURN is the earlier name for a rejection with bad values). Maker-checker and the state

@@ -290,7 +290,8 @@ async function withDatabase(cfg) {
   const schedule = () => { timer = setTimeout(() => purge().then(schedule), purgeDelayMs(cfg.etl.infra, new Date())); timer.unref(); };
   if (!cfg.etl.infra.DATABRIDGE_PURGE_AT) await purge();
   schedule();
-  const pipeline = createPipeline({ db, settings, mode: cfg.mode, log: cfg.log });
+  const pipeline = createPipeline({ db, settings, mode: cfg.mode, nsr: cfg.nsr, log: cfg.log });
+  await pipeline.prepare();
   const closeDb = db.close;
   db.close = async () => { clearTimeout(timer); await pipeline.stop(); return closeDb(); };
   return { ...cfg, db, settings, pipeline, store, deliveries };

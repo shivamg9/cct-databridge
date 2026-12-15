@@ -32,8 +32,11 @@ function createJobs({ db, infra, handlers, onStop, onFailed, log }) {
       if (!rowCount) throw new LeaseLost();
     };
     const tx = (fn) => db.tx(async (t) => { await guard(t); return fn(t); });
+    let beating = false; // a long transaction of the handler holds the job row: one waiting renewal is enough
     const beat = setInterval(() => {
-      db.q("UPDATE control.job SET lease_until = now() + make_interval(secs => $3) WHERE id = $1 AND lease_owner = $2 AND status = 'RUNNING'", [job.id, me, leaseMs / 1000]).catch(() => {});
+      if (beating) return;
+      beating = true;
+      db.q("UPDATE control.job SET lease_until = now() + make_interval(secs => $3) WHERE id = $1 AND lease_owner = $2 AND status = 'RUNNING'", [job.id, me, leaseMs / 1000]).catch(() => {}).finally(() => { beating = false; });
     }, Math.max(1, Math.floor(leaseMs / 3)));
     const done = (t) => t("UPDATE control.job SET status = 'DONE', finished_at = now(), last_error = NULL WHERE id = $1 AND status = 'RUNNING'", [job.id]);
     try {

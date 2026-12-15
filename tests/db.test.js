@@ -8,14 +8,12 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const { skip, startServer } = require('./helpers/pg.js');
+const { people, csv } = require('../scripts/make-households.js');
 let JSDOM = null;
 try { ({ JSDOM } = require('jsdom')); } catch (_) { /* browser test skipped */ }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const freshServer = () => startServer();
-
-const rows = (n) => Array.from({ length: n }, (_, i) => ({ source_ref: `f.csv#row${i + 2}`, status: i === n - 1 ? 'INVALID' : 'ACCEPTED', raw: { nin: `99${i}` }, mapped: { nin: `99${i}` }, issues: [] }));
-const batchBody = (over) => ({ source_id: 'SRC-LGA-UPLOAD', mode: 'IMPORT', mapping_version: 1, validation_ref: 'DRY-0001', file_meta: { name: 'f.csv', checksum: 'abc' }, rows: rows(3), ...over });
 
 test('console API: sign-in, saved configuration, roles and the audit log', { skip }, async () => {
   const t = await freshServer();
@@ -41,38 +39,27 @@ test('console API: sign-in, saved configuration, roles and the audit log', { ski
   } finally { await t.close(); }
 });
 
-test('console API: a batch is staged, approved by another person, then transferred once', { skip }, async () => {
+test('console API: a batch is checked by the server, then approved by another person', { skip }, async () => {
   const t = await freshServer();
   try {
     const [op, ap, admin] = [await t.login('operator'), await t.login('approver'), await t.login('admin')];
-    assert.equal((await t.call('POST', '/batches', batchBody(), ap)).status, 403, 'the approver does not import');
-    assert.equal((await t.call('POST', '/batches', batchBody({ mapping_version: 9 }), op)).status, 409, 'validated against the current mapping');
-    const b = (await t.call('POST', '/batches', batchBody(), op)).body;
+    assert.equal((await t.upload(ap, 'f.csv', csv([...people(3)]))).status, 403, 'the approver does not import');
+    const b = (await t.upload(op, 'f.csv', csv([...people(30)]))).body;
     assert.match(b.id, /^BAT-\d{8}-\d{4}$/);
-    assert.deepEqual([b.status, b.counts.received, b.counts.passed, b.counts.issues], ['PENDING_APPROVAL', 3, 2, 1], 'counts come from the rows');
+    assert.equal((await t.call('POST', `/batches/${b.id}/decision`, { decision: 'APPROVE' }, ap)).status, 409, 'not before it was checked');
+    await t.reach(b.id, 'PENDING_APPROVAL');
     const d = (await t.call('GET', `/batches/${b.id}`, null, ap)).body;
-    assert.equal(d.rows.length, 3, 'the approver sees every staged row');
+    assert.deepEqual([d.status, d.counts.received, d.counts.passed], ['PENDING_APPROVAL', 30, 30]);
+    assert.ok(d.rows.length > 0 && d.rows.length <= 20, 'a sample, not every row');
+    assert.match(d.rows[0].mapped.nin, /^\*+\d{4}$/, 'masked');
     assert.equal((await t.call('POST', `/batches/${b.id}/transfer`, {}, op)).status, 409, 'not before approval');
     assert.equal((await t.call('POST', `/batches/${b.id}/decision`, { decision: 'RETURN' }, ap)).status, 422, 'a return needs a reason');
-    const mine = (await t.call('POST', '/batches', batchBody(), admin)).body;
+    const mine = (await t.upload(admin, 'g.csv', csv([...people(3, 500)]))).body;
+    await t.reach(mine.id, 'PENDING_APPROVAL');
     assert.equal((await t.call('POST', `/batches/${mine.id}/decision`, { decision: 'APPROVE' }, admin)).status, 403, 'maker cannot be checker');
     assert.equal((await t.call('POST', `/batches/${b.id}/decision`, { decision: 'APPROVE' }, ap)).body.status, 'APPROVED');
     assert.equal((await t.call('POST', `/batches/${b.id}/decision`, { decision: 'RETURN', reason: 'late' }, ap)).status, 409);
-    const tr = (await t.call('POST', `/batches/${b.id}/transfer`, {}, op)).body;
-    assert.deepEqual([tr.status, tr.transferred_by], ['LOADING', 'operator@databridge.com']);
-    assert.equal((await t.call('POST', `/batches/${b.id}/transfer`, {}, op)).status, 409, 'transferred once');
-    const res = (await t.call('POST', `/batches/${b.id}/result`, { transfer_ref: 'RUN-1', result: { status: 'COMPLETED', label: 'Completed', received: 3, written: 2 } }, op)).body;
-    assert.deepEqual([res.transfer_ref, res.transfer_result.written], ['RUN-1', 2]);
-    // A mapping published after approval blocks the transfer.
-    const b2 = (await t.call('POST', '/batches', batchBody(), op)).body;
-    await t.call('POST', `/batches/${b2.id}/decision`, { decision: 'APPROVE' }, ap);
-    const map = (await t.call('GET', '/bootstrap', null, admin)).body.mappings['SRC-LGA-UPLOAD'];
-    assert.equal((await t.call('POST', '/config', { op: 'publishMapping', args: ['SRC-LGA-UPLOAD', map.rows, 'test'] }, admin)).status, 200);
-    assert.equal((await t.call('POST', `/batches/${b2.id}/transfer`, {}, op)).body.error.code, 'MAPPING_CHANGED');
-    const hist = d.history.map((h) => h.action);
-    assert.deepEqual(hist, ['BATCH_PENDING_APPROVAL', 'BATCH_TRANSFORMED', 'BATCH_LANDED', 'BATCH_RECEIVED']);
-    const full = (await t.call('GET', `/batches/${b.id}`, null, op)).body.history.map((h) => h.action).reverse();
-    assert.deepEqual(full, ['BATCH_RECEIVED', 'BATCH_LANDED', 'BATCH_TRANSFORMED', 'BATCH_PENDING_APPROVAL', 'BATCH_APPROVED', 'BATCH_LOADING', 'BATCH_ACKNOWLEDGED']);
+    assert.deepEqual(d.history.map((h) => h.action), ['BATCH_PENDING_APPROVAL', 'BATCH_TRANSFORMED', 'BATCH_LANDED', 'BATCH_RECEIVED']);
   } finally { await t.close(); }
 });
 
@@ -105,42 +92,8 @@ test('console in the browser: changes are saved to PostgreSQL and survive a relo
     return { w, $, $$, click, until, signIn, signOut, text, errors };
   };
   try {
-    // Operator: validate a sample file and send it for approval. The batch and its rows are in PostgreSQL.
-    let u = boot();
-    await u.signIn('operator');
-    u.click('[data-act="nav"][data-arg="ingest"]');
-    u.click('[data-act="wiz-source"][data-arg="SRC-LGA-UPLOAD"]');
-    u.click('[data-act="wiz-sample"][data-arg="good"]');
-    u.click('[data-act="wiz-start"]');
-    await u.until(() => /Awaiting approval/.test(u.text()) && u.$('[data-act="batch-report"]'), 'batch page');
-    const id = u.$('[data-act="batch-report"]').dataset.arg;
-    assert.match(id, /^BAT-\d{8}-\d{4}$/, 'the server numbers the batch');
-    assert.equal((await t.db.q('SELECT count(*)::int AS n FROM batch_row WHERE batch_id = $1', [id])).rows[0].n, 20, 'every row is staged');
-    await u.signOut();
-    // Approver, in a fresh page: the batch and its rows come from the server.
-    u = boot();
-    await u.signIn('approver');
-    u.click('[data-act="approval-all"]');
-    u.click(`[data-act="batch"][data-arg="${id}"]`);
-    await u.until(() => u.$$('main details.rec-row').length === 8, 'rows from the server');
-    u.click('[data-act="batch-approve"]');
-    await u.until(() => /Approved/.test(u.text()) && !u.$('[data-act="batch-approve"]'), 'approved');
-    assert.equal((await t.db.q('SELECT status, decided_by FROM import_batch WHERE id = $1', [id])).rows[0].decided_by, 'approver@databridge.com');
-    await u.signOut();
-    // Operator: transfer; the result is saved on the batch.
-    u = boot();
-    await u.signIn('operator');
-    u.click('[data-act="nav"][data-arg="runs"]');
-    u.click(`[data-act="batch"][data-arg="${id}"]`);
-    await u.until(() => u.$('[data-act="batch-transfer"]') && !u.$('[data-act="batch-transfer"]').disabled, 'transfer button');
-    u.click('[data-act="batch-transfer"]');
-    await u.until(() => /Transfer (completed|processing)/.test(u.text()), 'transfer ran');
-    for (let i = 0; i < 50 && !(await t.db.q('SELECT transfer_result FROM import_batch WHERE id = $1', [id])).rows[0].transfer_result; i++) await sleep(100);
-    const saved = (await t.db.q('SELECT status, transfer_result FROM import_batch WHERE id = $1', [id])).rows[0];
-    assert.deepEqual([saved.status, saved.transfer_result.written], ['ACKNOWLEDGED', 20]);
+    const u = boot();
     // Admin renames a source; a reload (same tab, saved session) shows the new name.
-    await u.signOut();
-    u = boot();
     await u.signIn('admin');
     u.click('[data-act="nav"][data-arg="settings"]');
     u.click('main [data-act="nav"][data-arg="sources"]');
@@ -156,9 +109,6 @@ test('console in the browser: changes are saved to PostgreSQL and survive a relo
     r.click('[data-act="nav"][data-arg="settings"]');
     r.click('main [data-act="nav"][data-arg="sources"]');
     assert.match(r.text(), /Plateau State Registry/, 'the rename is there after a reload');
-    // The transferred batch is still listed with its saved result.
-    r.click('[data-act="nav"][data-arg="runs"]');
-    assert.ok(r.$(`[data-act="batch"][data-arg="${id}"]`), 'a transferred batch from an earlier session is listed');
     assert.deepEqual(u.errors.concat(r.errors), []);
   } finally { await t.close(); }
 });
