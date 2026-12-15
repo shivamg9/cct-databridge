@@ -276,7 +276,7 @@ function createServer(opts) {
 }
 
 // With DATABASE_URL: create the tables, seed the first start, and back the record and delivery stores with
-// PostgreSQL. The retention job removes staged rows older than the retention period.
+// PostgreSQL. A process that runs background jobs also runs the retention job (server/etl/retention.js).
 async function withDatabase(cfg) {
   if (!cfg.databaseUrl) return cfg;
   const { openDb } = require('./db.js');
@@ -285,18 +285,16 @@ async function withDatabase(cfg) {
   await db.migrate();
   await db.seed({ mode: cfg.mode });
   async function purge() {
-    try {
-      const { landing_retention_days: days } = await settings.current();
-      const n = await db.purge(days);
-      if (n.rows) console.log(`Retention: removed ${n.rows} staged rows older than ${days} days.`);
-    } catch (e) { console.error(`Retention purge failed: ${e.message}`); }
+    try { await pipeline.retention.run(); } catch (e) { console.error(`Retention failed: ${e.message}`); }
   }
   let timer = null;
   const schedule = () => { timer = setTimeout(() => purge().then(schedule), purgeDelayMs(cfg.etl.infra, new Date())); timer.unref(); };
-  if (!cfg.etl.infra.DATABRIDGE_PURGE_AT) await purge();
-  schedule();
   const pipeline = createPipeline({ db, settings, mode: cfg.mode, nsr: cfg.nsr, log: cfg.log });
   await pipeline.prepare({ records: cfg.dataFile, deliveries: cfg.nsrDeliveryFile });
+  if (cfg.etl.infra.DATABRIDGE_WORKER_ENABLED) {
+    if (!cfg.etl.infra.DATABRIDGE_PURGE_AT) await purge();
+    schedule();
+  }
   const closeDb = db.close;
   db.close = async () => { clearTimeout(timer); await pipeline.stop(); return closeDb(); };
   return { ...cfg, db, settings, pipeline };

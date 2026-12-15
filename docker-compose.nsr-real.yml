@@ -1,7 +1,8 @@
 # Local stack that sends to the REAL NSR (staff-nsr.openg2p.dpiforall.com). Synthetic records only (demo mode).
 #   docker compose -f docker-compose.yml -f docker-compose.nsr-real.yml up -d
 #   docker compose restart frontend        # nginx must pick up the recreated backend
-# Sending still needs an operator: Transfers > Send to NSR, the NSR submit key, and a confirmation.
+# Only households of a batch that a second person approved are sent. With NSR_WEBHOOK_AUTO_SEND=true in .env sending
+# starts with the approval; otherwise the operator chooses Transfer to NSIPA Registry on the approved batch.
 # Back to the mock: docker compose -f docker-compose.yml -f docker-compose.nsr-mock.yml up -d
 services:
   backend:

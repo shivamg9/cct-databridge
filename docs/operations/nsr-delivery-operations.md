@@ -4,15 +4,14 @@ For the people who send households to NSR and look after the deliveries. Backgro
 
 ## Sending households (console)
 
-**Transfers → Send to NSR** (Transfer operators and Platform admins can send; Data quality analysts and Auditors can check and view).
+Households are sent from approved batches only ([etl-operations.md](etl-operations.md)). No keys are entered in the browser.
 
-1. **Connect**: enter the API key. To send, also enter the NSR submit key and your name or ID. Keys stay in the page and are gone when it is closed.
-2. **Select households**: only households marked *Ready* can be ticked. The others say why in plain words (for example "Consent to share data was not given.").
-3. **Check Selected**: DataBridge checks the households and shows what NSR would receive. *Notes for the NSR team* lists values NSR would fill in itself and codes NSR has not confirmed. *Show the request NSR will receive* shows the full message.
-4. **Send**: tick the confirmation and press **Send to NSR**.
-5. **Result**: *Sent. NSR received the message.* with the NSR reference (correlation ID). NSR adds households in the background, so check the Household Register before telling anyone the household is registered.
+1. **Start**: with `NSR_WEBHOOK_AUTO_SEND=true` sending starts with the approval. Otherwise an operator opens the approved batch and chooses **Transfer to NSIPA Registry**.
+2. **Follow**: the batch page counts the households as they are acknowledged. The page can be closed.
+3. **Settle**: *Messages that need attention* on the batch page lists failed and uncertain messages, with **Retry**, **Found in NSIPA Registry**, **Not in NSIPA Registry** and **Do Not Send**. Write what you checked first. The batch stays *Sending* until each one is settled.
+4. **Result**: *Received by the NSIPA Registry. Save not confirmed.* NSR adds households in the background, so check the Household Register before telling anyone the household is registered.
 
-The same steps through the API are in the integration reference (preview, then submit with `"confirm": true`).
+All messages are under *Transfers → Sent to NSIPA Registry*.
 
 ## Delivery statuses
 
@@ -22,10 +21,10 @@ The same steps through the API are in the integration reference (preview, then s
 | Received by NSR | `ACCEPTED` | NSR acknowledged the message (`ACK`). Not yet proof the household is in the register (`registry_commit: NOT_CONFIRMED`) | Confirm in the NSR Household Register using the NSR reference |
 | Will retry | `RETRY_SCHEDULED` | NSR was unreachable or busy (refused connection, 429, 502, 503). Nothing was received | Nothing. DataBridge retries with growing delays (`next_attempt_at`). Press **Retry** to send now |
 | Check NSR | `CONFIRMATION_PENDING` | NSR may or may not have received it (timeout, 500, 504, connection lost, or DataBridge restarted mid-send) | **Look in NSR first.** Found: **Found in NSR** (note what you checked). Not found: **Not in NSR**, then **Retry** |
-| Rejected by NSR | `REJECTED` | NSR refused the message (NACK or 4xx) | Read `last_reason` and the `ack` fields. Fix the data, then send again |
+| Rejected by NSR | `REJECTED` | NSR refused the message (NACK or 4xx), with every household in it | Read `last_reason` and the `ack` fields. Correct the data and upload it again |
 | Not delivered | `DELIVERY_FAILED` | Retries used up, or a configuration fault (401, 403, 404, certificate error), or reconciled as not received | Fix the cause (see Troubleshooting), then **Retry** |
 
-A household cannot be sent again while it has a delivery that is Sending, Will retry or Check NSR. A household NSR already received cannot be sent again unchanged; if its records changed, the API needs `"resubmit": true` (ask the NSR team first whether a resend updates or duplicates the household).
+A household leaves its batch once. If its data changes, upload it again: the new batch marks it as an update and needs its own approval (ask the NSR team first whether a resend updates or duplicates the household).
 
 ## API commands
 
@@ -66,13 +65,13 @@ Log lines look like `nsr delivery dlv-… attempt 2 RETRY -> RETRY_SCHEDULED htt
 
 ## Audit trail
 
-Every submission, attempt, manual retry, reconciliation and restart recovery is appended to `/data/<mode>-nsr-deliveries.json.audit.jsonl` (household serials, record IDs counts, operator, status, HTTP status, correlation ID; never field values):
+Every queued message, attempt, retry, reconciliation and recovery is in `control.audit_log` (origin `nsr`) and on Settings → Audit Log: household counts, operator, status, HTTP status, correlation ID; never field values.
 
-```bash
-k -n cct-databridge exec deploy/databridge-backend -- tail -n 50 /data/demo-nsr-deliveries.json.audit.jsonl
+```sql
+SELECT at, actor, action, target, detail FROM control.audit_log WHERE origin = 'nsr' ORDER BY id DESC LIMIT 50;
 ```
 
-Delivery state (including the message sent, for retries) is in `/data/demo-nsr-deliveries.json` on the same volume as the records. It contains personal data in integration mode: treat it like the record store (no copies, no attachments).
+Messages are in `control.nsr_delivery`. The values to send are encrypted in `payload` and removed once the registry has accepted or refused the message.
 
 ## Troubleshooting
 
@@ -81,9 +80,9 @@ Delivery state (including the message sent, for retries) is in `/data/demo-nsr-d
 | `503 NSR_WEBHOOK_DISABLED` | Webhook off | Expected until enabled (runbook) |
 | `403 NSR_SUBMIT_FORBIDDEN` | Standard API key used | Use the NSR submit key |
 | `400 OPERATOR_REQUIRED` | No `X-Operator-Id` | Add your name or ID |
-| Household *Needs correction*: `HOUSEHOLD_FIELD_CONFLICT` | Members carry different household values (address, dwelling…) | Correct the source records so they agree, push again, check again |
-| `CONSENT_NOT_GIVEN` / `CONSENT_MISSING` | A member record lacks consent | Never override. Obtain consent through the agreed NSR process, update the records |
-| `MEMBER_COUNT_MISMATCH` | `member_count` differs from the member records on file | Load the missing members, or correct the count |
+| `409 NOT_APPROVED` | The household is not waiting in an approved batch | Approve its batch, or look in Send History: it may have been sent |
+| Held: members carry different household values | Address, dwelling and so on differ between the rows of one household | Correct the rows so they agree and upload the corrected file |
+| Held: consent missing or not given | A member row lacks consent | Never override. Obtain consent through the agreed process, then correct the file |
 | `SYNTHETIC_NOT_ALLOWED` | Test records, and synthetic sending is off | Expected outside an approved staging test |
 | Every attempt `RETRY_SCHEDULED`, `error=ENOTFOUND` / `EAI_AGAIN` | DNS from the pod | Runbook step 5 (egress and DNS) |
 | `error=ECONNREFUSED` / `ETIMEDOUT` before sending | Network path or firewall | Runbook step 5 |

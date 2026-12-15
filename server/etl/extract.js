@@ -235,7 +235,9 @@ function createExtract({ db, settings, crypt, files, jobs, mode }) {
     const id = body && typeof body === 'object' && typeof body.internal_record_id === 'string' ? body.internal_record_id.trim() : null;
     const out = await db.tx(async (t) => {
       await t("SELECT pg_advisory_xact_lock(hashtext('databridge-push:' || $1))", [actor]);
-      const prev = id ? (await t('SELECT p.*, b.status AS batch_status, EXISTS (SELECT 1 FROM rejects.household h WHERE h.batch_id = p.batch_id AND h.serial = p.household_serial) AS held FROM control.pushed_record p JOIN control.import_batch b ON b.id = p.batch_id WHERE internal_record_id = $1', [id])).rows[0] : null;
+      const prev = id ? (await t(`SELECT p.*, b.status AS batch_status,
+        EXISTS (SELECT 1 FROM rejects.household h WHERE h.batch_id = p.batch_id AND h.serial = p.household_serial)
+        OR (b.purged ? 'rejects' AND NOT EXISTS (SELECT 1 FROM loaded.record l WHERE l.batch_id = p.batch_id AND l.household_serial = p.household_serial)) AS held FROM control.pushed_record p JOIN control.import_batch b ON b.id = p.batch_id WHERE internal_record_id = $1`, [id])).rows[0] : null;
       const v = R.validateRecord(body, { mode, defaults: prev ? prev.system_values : null });
       if (!v.record) return { ok: false, errors: v.errors };
       const h = crypt.hash('pushed', R.hash(v.record));

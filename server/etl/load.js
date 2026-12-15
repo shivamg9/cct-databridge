@@ -49,13 +49,16 @@ function createLoader({ db, settings, crypt, jobs, nsr, log }) {
   // The last check before sending. Somebody in the household was loaded after this batch was checked, or is being
   // sent in another batch right now: the household goes back to the approver. Returns the serials it took out.
   async function recheck(t, batchId, serials) {
-    const { rows } = await t(`SELECT DISTINCT ON (m.serial) m.serial, m.row_no, x.batch_id, x.place FROM staging.member m CROSS JOIN LATERAL (
-        SELECT l.batch_id, 'LOADED' AS place FROM loaded.record l WHERE l.nin_hash = m.nin_hash AND l.id > COALESCE(m.matched_loaded_id, 0)
-        UNION ALL SELECT l.batch_id, 'LOADED' FROM loaded.record l WHERE l.internal_record_id = m.record_id AND l.id > COALESCE(m.matched_loaded_id, 0)
-        UNION ALL SELECT l.batch_id, 'LOADED' FROM loaded.record l WHERE l.match_key = m.match_key AND l.household_serial = m.serial AND (l.nin_hash IS NULL OR m.nin_hash IS NULL) AND l.id > COALESCE(m.matched_loaded_id, 0)
-        UNION ALL SELECT o.batch_id, 'SENDING' FROM staging.member o JOIN staging.household h ON h.batch_id = o.batch_id AND h.serial = o.serial
-          WHERE o.nin_hash = m.nin_hash AND o.batch_id <> m.batch_id AND h.status IN ('QUEUED', 'UNCERTAIN', 'FAILED')
-        LIMIT 1) x WHERE m.batch_id = $1 AND m.serial = ANY($2) ORDER BY m.serial, m.row_no`, [batchId, serials]);
+    // Each person is looked up by key first and the household's state after that (MATERIALIZED keeps this order): the
+    // states change while messages leave, so the planner's idea of how many are queued is always out of date.
+    const { rows } = await t(`WITH m AS MATERIALIZED (SELECT row_no, serial, record_id, nin_hash, match_key, COALESCE(matched_loaded_id, 0) AS seen FROM staging.member WHERE batch_id = $1 AND serial = ANY($2)),
+      other AS MATERIALIZED (SELECT m.serial, m.row_no, o.batch_id, o.serial AS other_serial FROM m JOIN staging.member o ON o.nin_hash = m.nin_hash WHERE o.batch_id <> $1)
+      SELECT DISTINCT ON (serial) serial, row_no, batch_id, place FROM (
+        SELECT m.serial, m.row_no, l.batch_id, 'LOADED' AS place FROM m JOIN loaded.record l ON l.nin_hash = m.nin_hash AND l.id > m.seen
+        UNION ALL SELECT m.serial, m.row_no, l.batch_id, 'LOADED' FROM m JOIN loaded.record l ON l.internal_record_id = m.record_id AND l.id > m.seen
+        UNION ALL SELECT m.serial, m.row_no, l.batch_id, 'LOADED' FROM m JOIN loaded.record l ON l.match_key = m.match_key AND l.household_serial = m.serial AND (l.nin_hash IS NULL OR m.nin_hash IS NULL) AND l.id > m.seen
+        UNION ALL SELECT x.serial, x.row_no, x.batch_id, 'SENDING' FROM other x JOIN staging.household h ON h.batch_id = x.batch_id AND h.serial = x.other_serial WHERE h.status IN ('QUEUED', 'UNCERTAIN', 'FAILED')
+      ) x ORDER BY serial, row_no, place`, [batchId, serials]);
     if (rows.length) {
       await t("UPDATE staging.household h SET status = 'RETURNED', review_reason = x.reason FROM jsonb_to_recordset($2::jsonb) AS x(serial text, reason text) WHERE h.batch_id = $1 AND h.serial = x.serial",
         [batchId, JSON.stringify(rows.map((r) => ({ serial: r.serial, reason: r.place === 'LOADED' ? `Member already loaded${r.batch_id ? ` in batch ${r.batch_id}` : ''} (row ${r.row_no})` : `Member is being sent in batch ${r.batch_id} (row ${r.row_no})` })))]);
@@ -190,11 +193,11 @@ function createLoader({ db, settings, crypt, jobs, nsr, log }) {
     jobs.kick();
   }
   async function households(t, batchId, deliveryId, status, result) {
-    await t('UPDATE staging.household SET status = $3, result = $4 WHERE batch_id = $1 AND delivery_id = $2', [batchId, deliveryId, HOUSEHOLD_STATUS[status], JSON.stringify(result)]);
+    const serials = (await t('UPDATE staging.household SET status = $3, result = $4 WHERE batch_id = $1 AND delivery_id = $2 RETURNING serial', [batchId, deliveryId, HOUSEHOLD_STATUS[status], JSON.stringify(result)])).rows.map((r) => r.serial);
     if (status !== 'ACCEPTED') return;
+    // By serial, without a join: on a new batch the planner may join row by row over the whole batch.
     await t(`INSERT INTO loaded.record (internal_record_id, household_serial, nin_hash, match_key, content_hash, record, batch_id, delivery_id, ack_status, ingest_id)
-      SELECT m.record_id, m.serial, m.nin_hash, m.match_key, m.content_hash, m.record, m.batch_id, $2, $3, $4 FROM staging.member m JOIN staging.household h ON h.batch_id = m.batch_id AND h.serial = m.serial
-      WHERE h.batch_id = $1 AND h.delivery_id = $2 ORDER BY m.row_no`, [batchId, deliveryId, result.ack_status || result.outcome, result.correlation_id]);
+      SELECT record_id, serial, nin_hash, match_key, content_hash, record, batch_id, $2, $3, $4 FROM staging.member WHERE batch_id = $1 AND serial = ANY($5) ORDER BY row_no`, [batchId, deliveryId, result.ack_status || result.outcome, result.correlation_id, serials]);
   }
 
   function pump() { if (!stopped && cfg.enabled && !pumping) pumping = fill().finally(() => { pumping = null; }); }

@@ -97,9 +97,18 @@ function createFileStore({ kind, root, fileKey }) {
     return hash.digest('hex');
   }
   const remove = (name) => fs.promises.rm(full(name), { force: true });
+  // Removes files of a folder that nobody has written to for this long. Returns how many.
+  async function sweep(folder, olderThanMs) {
+    let n = 0;
+    for (const f of await fs.promises.readdir(full(folder)).catch((e) => { if (e.code === 'ENOENT') return []; throw e; })) {
+      const name = `${folder}/${f}`, st = await fs.promises.stat(full(name)).catch(() => null);
+      if (st && st.isFile() && Date.now() - st.mtimeMs > olderThanMs) { await remove(name); n++; }
+    }
+    return n;
+  }
   const rename = async (from, to) => { await fs.promises.mkdir(path.dirname(full(to)), { recursive: true }); await fs.promises.rename(full(from), full(to)); };
 
-  return { kind, check, write, open, sha256, remove, rename };
+  return { kind, check, write, open, sha256, remove, sweep, rename };
 }
 
 module.exports = { createFileStore, FileTooLarge };

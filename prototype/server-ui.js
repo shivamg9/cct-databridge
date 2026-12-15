@@ -321,7 +321,7 @@
     const SHOWN = (k) => !['internal_record_id', 'synthetic', 'data_source'].includes(k);
     // Every checked row, page by page. Unmasked only for payload.view with a reason; the server audits each page.
     function allRows(d) {
-      if (!d.counts.passed) return '';
+      if (!d.counts.passed || d.purged.staging) return '';
       const key = `allrows:${d.id}`, m = UI.unmask, full = m.on && m.id === d.id;
       const l = !UI.allRows ? null : getPage(key, `/batches/${d.id}/rows`, full ? { view: 'full', reason: m.reason } : {});
       const cols = [['Row', 80, 'num'], ['Household', 190], ['Name', 200], ['NIN', 150], ['Born', 130], ['LGA', 180], ['Change', 120]];
@@ -336,6 +336,7 @@
       const sb = UI.sb;
       const top = head('Data Imports', null, null, null, { icon: h.ICON_IMPORT, sub: h.IMPORTS_SUB });
       if (!sb || sb.id !== UI.batchId || !sb.d) return html`${top}<section class="panel"><div class="body">${sb && sb.error ? html`<div class="callout crit" role="alert">${sb.error}</div>` : empty('Loading batch…')}</div></section>`;
+      const removed = Object.entries({ files: 'the uploaded file', landing: 'rows as received', rejects: 'held households', staging: 'checked rows' }).filter(([k]) => sb.d.purged[k]).map(([k, l]) => `${l} (${when(sb.d.purged[k])})`);
       const d = sb.d, c = d.counts, f = d.file, held = d.stage_counts && d.stage_counts.transform ? d.stage_counts.transform.held_households : 0;
       const tile = (v, l, tone) => html`<div class="tile" data-tone="${tone || ''}"><b>${num(v)}</b><span>${l}</span></div>`;
       return html`${top}
@@ -346,7 +347,8 @@
             ${f ? html`<p class="small muted" style="margin:4px 0 0">${size(Number(f.size))} · Uploaded by ${f.uploaded_by} · Checksum <span class="mono" title="${f.sha256}">${f.sha256.slice(0, 16)}…</span></p>` : ''}</div>
           <div class="tiles">${tile(c.received, 'Rows uploaded')}${tile(c.passed, 'Passed import checks', 'good')}${tile(c.issues, 'Rows with issues', c.issues ? 'warn' : '')}${tile(c.excluded, 'Excluded')}</div>
           <div class="btns"><button class="btn sm" data-act="batch-report" data-arg="${d.id}" ${dis('report.download')}>Download audit report</button>
-            ${held && E.can('run.start') ? html`<button class="btn sm" data-act="batch-rejects" data-arg="${d.id}">Download held households (${num(held)})</button>${d.mode === 'IMPORT' && !['REJECTED', 'STOPPED'].includes(d.status) ? html`<button class="btn sm" data-act="batch-correct" data-arg="${d.id}">Upload Corrected File</button>` : ''}` : ''}</div>
+            ${held && E.can('run.start') ? html`${d.purged.rejects ? '' : html`<button class="btn sm" data-act="batch-rejects" data-arg="${d.id}">Download held households (${num(held)})</button>`}${d.mode === 'IMPORT' && !['REJECTED', 'STOPPED'].includes(d.status) ? html`<button class="btn sm" data-act="batch-correct" data-arg="${d.id}">Upload Corrected File</button>` : ''}` : ''}</div>
+          ${removed.length ? html`<p class="small muted" style="margin:0">Removed after the retention period: ${removed.join(', ')}. The counts and the history stay.</p>` : ''}
         </div></section>
         ${timeline(d)}${nextStep(d)}${deliveryProblems(d)}${accounting(d)}${findings(d)}${sampleRows(d)}
         <section class="panel"><header><h3>History</h3></header>${table({ key: `batch-hist:${d.id}`, items: d.history, cols: [['Time', 160], ['By', 220], ['Role', 150], ['Action', 220], ['Note', '']],

@@ -37,22 +37,18 @@ Each household object holds the household-level keys once and the members in `ho
 ## 2. Architecture and data flow
 
 ```
- stored member records (JSON store, unchanged)
-        │ group by nsr_household_serial
+ staging.household of an APPROVED batch (a second person approved it; see ../operations/etl-operations.md)
+        │ server/etl/load.js: re-check against loaded records, pack up to the limits
         ▼
  household-mapper.js ── mapping.json (one entry per NSR field) ──► household object + errors + warnings
-        │
- POST /api/v1/nsr/preview ──► operator reviews (masked unless demo unmasked pull)
-        │ "confirm": true, NSR submit key, X-Operator-Id
- POST /api/v1/nsr/submit[/batch]
-        │ delivery written to disk (PENDING, in flight) ── audit line
+        │ deliveries stored (PENDING), payload encrypted ── audit line
         ▼
- client.js ── HTTPS POST /partner/ingest_data ──► NSR
+ client.js ── HTTPS POST /partner/ingest_data, NSR_SEND_CONCURRENCY at a time ──► NSR
         │ classify the answer
         ▼
- ACCEPTED / REJECTED / RETRY_SCHEDULED / CONFIRMATION_PENDING / DELIVERY_FAILED ── audit line, log line
+ ACCEPTED / REJECTED / RETRY_SCHEDULED / CONFIRMATION_PENDING / DELIVERY_FAILED ── audit line, log line, loaded.record
         ▲
- retry timer (every 5 s): resends due RETRY_SCHEDULED deliveries only
+ sender: takes PENDING and due RETRY_SCHEDULED messages, with a lease, from any process
 ```
 
 Code: `server/integrations/nsr/`
@@ -64,10 +60,12 @@ Code: `server/integrations/nsr/`
 | `household-mapper.js` | Groups records into households, checks them, interprets `mapping.json`, masks previews |
 | `payload-builder.js` | The OpenG2P envelope, message IDs, timestamps |
 | `client.js` | HTTPS client (Node built-ins) and response classification |
-| `delivery-store.js` | Durable delivery state (JSON file, atomic rename) and the JSONL audit trail |
-| `delivery-service.js` | Preview, submit, dispatch, retry, reconcile, recovery after restart, retry timer |
+| `delivery-store.js` | Delivery state in a JSON file: only for the demo without a database, where nothing can be sent |
+| `delivery-service.js` | Rules shared by every sender: request checks, classification of answers, retry times. Refuses everything without an approval check |
+| `../../etl/load.js` | Preview, submit, queue, send, retry, reconcile and recovery with a database |
+| `commit-check.js` | `NSR_COMMIT_CHECK`: `none`, or `poll` an address for the save (its format is our proposal) |
 
-Nothing is sent on its own: not at startup, not when demo records are seeded, not on push or pull. With `NSR_WEBHOOK_AUTO_SEND=true`, an operator's submitted transfer is queued through `/submit/auto`; it still needs the submit key and an operator name, and blocked or already-sent households are skipped, including an accepted household whose data changed. Only `submit` requests from an operator create deliveries. The timer only resends deliveries that were already submitted and are due for a retry.
+**Only households of an approved batch can be sent, by any route.** Every other household gets `409 NOT_APPROVED`. With `NSR_WEBHOOK_AUTO_SEND=true` sending starts with the approval; otherwise an operator starts it on the batch page. `/submit`, `/submit/batch` and `/submit/auto` still work for approved households that have not left yet. A household with a member who was loaded after its batch was checked goes back to the approver.
 
 ## 3. DataBridge API
 
@@ -117,10 +115,11 @@ Values follow the pull rules: masked by the build sheet's sensitivity, except wi
 | `400` | `CONFIRMATION_REQUIRED`, `INVALID_REQUEST`, `OPERATOR_REQUIRED` | Missing `"confirm": true`, bad body, or no `X-Operator-Id` |
 | `401` | `UNAUTHORISED` | No or wrong `X-API-Key` |
 | `403` | `NSR_SUBMIT_FORBIDDEN` | Not the NSR submit key |
-| `409` | `DUPLICATE_SUBMISSION` | `details[].code`: `DELIVERY_IN_PROGRESS`, `ALREADY_ACCEPTED` (same content), `ACCEPTED_BEFORE_CHANGED` (needs `"resubmit": true`) |
+| `409` | `NOT_APPROVED` | At least one household is not waiting in an approved batch: not approved, unknown, or already sent. `details` lists them. Nothing is sent |
+| `409` | `REVIEW_NEEDED` | A member was loaded in the meantime; the approver decides |
+| `409` | `SEVERAL_BATCHES`, `BATCH_CHANGED` | The households are in different batches, or are not the ones that were approved |
 | `409` | `IDEMPOTENCY_KEY_REUSED` | The key was used for other households |
 | `413` | `BATCH_TOO_LARGE` | More households than `NSR_WEBHOOK_MAX_BATCH_HOUSEHOLDS`, or the message larger than `NSR_WEBHOOK_MAX_BODY_BYTES`. Nothing is truncated; split the batch |
-| `422` | `VALIDATION_FAILED` | At least one household is blocked; `details` lists each household's errors. Nothing is sent |
 | `503` | `NSR_WEBHOOK_DISABLED` | The webhook is off |
 
 A successful submit returns `201` with the delivery after its first attempt (status `ACCEPTED`, `REJECTED`, `RETRY_SCHEDULED`, `CONFIRMATION_PENDING` or `DELIVERY_FAILED`).
@@ -146,14 +145,14 @@ NSR ingestion is asynchronous. The NSR answer (specification §6) is recorded in
 - **Why uncertain outcomes are not resent automatically**: the household may already be in NSR. A blind resend could create it twice, and the specification gives no way to deduplicate. An operator checks NSR and reconciles (`ACCEPTED`, or `NOT_RECEIVED` then retry).
 - **Backoff**: exponential with jitter. Attempt *n* waits between half and all of `min(NSR_WEBHOOK_RETRY_MAX_MS, NSR_WEBHOOK_RETRY_BASE_MS × 2^(n-1))` (defaults: 30 s base, 30 min cap). After `NSR_WEBHOOK_MAX_RETRIES` (default 5) automatic retries, the delivery becomes `DELIVERY_FAILED` (the dead-letter state, `last_reason` says "retries used up"). A manual retry gives it a fresh allowance.
 - **Same message ID on retries**: every attempt of one delivery reuses its `message_id` and timestamp, so NSR can recognise a repeat if it deduplicates (open question 5). A new submission gets a new ID.
-- **Duplicate protection**: a household with a delivery in `PENDING`, `RETRY_SCHEDULED` or `CONFIRMATION_PENDING` cannot be submitted again. An `ACCEPTED` household with the same content cannot be resubmitted; with changed content it needs `"resubmit": true`. `Idempotency-Key` makes a client's own retries safe.
-- **Durability**: the delivery is written to disk, marked in flight, before each send. After a crash or restart, an in-flight delivery becomes `CONFIRMATION_PENDING`; `RETRY_SCHEDULED` deliveries resume. The store is one JSON file on the same volume as the records, which suits the single-replica deployment (the backend must stay at 1 replica).
+- **Duplicate protection**: a household leaves its batch once. Changed data comes in a new batch, which marks it as an update and needs its own approval. `Idempotency-Key` makes a client's own retries safe.
+- **Durability**: the delivery is in PostgreSQL, marked with a lease, before each send. If the sender stops half way, the delivery becomes `CONFIRMATION_PENDING` when the lease ends (`DATABRIDGE_JOB_LEASE_MS`); `RETRY_SCHEDULED` deliveries resume.
 
 ## 6. Configuration
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `NSR_WEBHOOK_ENABLED` | `false` | Master switch. Off: preview only |
+| `NSR_WEBHOOK_ENABLED` | `false` | Master switch. Off: preview only. `true` needs `DATABASE_URL` |
 | `NSR_WEBHOOK_BASE_URL` | `https://staff-nsr.openg2p.dpiforall.com` | Scheme and host only. Must be `https` (plain `http` only for loopback or with `NSR_WEBHOOK_INSECURE_TEST_ENDPOINT=true`, for the mock) |
 | `NSR_WEBHOOK_DATA_MODEL` | `CCT_DATABRIDGE_INTAKE` | `data_model` query parameter |
 | `NSR_WEBHOOK_REGISTER_ID` | `a0000000-0000-4000-8000-000000000002` | `register_id` |
@@ -162,15 +161,17 @@ NSR ingestion is asynchronous. The NSR answer (specification §6) is recorded in
 | `NSR_WEBHOOK_SIGNATURE` | — (**secret**) | `signature`. Required when enabled |
 | `DATABRIDGE_NSR_SUBMIT_KEY` | — (**secret**) | Key that may submit, retry and reconcile. Required when enabled; must differ from the other keys |
 | `NSR_WEBHOOK_ALLOW_SYNTHETIC` | `false` | Allow `synthetic: true` households. Only for an approved test in staging |
-| `NSR_WEBHOOK_AUTO_SEND` | `false` | Allow `/submit/auto`: a submitted transfer goes to NSR with no per-household preview |
+| `NSR_WEBHOOK_AUTO_SEND` | `false` | Sending starts with the approval. Off: an operator starts each approved batch |
+| `NSR_SEND_CONCURRENCY` / `NSR_SEND_RATE_PER_SEC` | `4` / `0` (no limit) | Messages at the same time, and per second; both per process |
+| `NSR_COMMIT_CHECK` / `_URL` / `_INTERVAL_MS` | `none` / — / `60000` | How a save is confirmed (open question 4) |
 | `NSR_WEBHOOK_TIMEOUT_MS` | `20000` | Per request. Keep below the frontend proxy's 30 s read timeout |
 | `NSR_WEBHOOK_MAX_RETRIES` | `5` | Automatic retries before `DELIVERY_FAILED` |
 | `NSR_WEBHOOK_RETRY_BASE_MS` / `_MAX_MS` | `30000` / `1800000` | Backoff base and cap |
-| `NSR_WEBHOOK_WORKER_INTERVAL_MS` | `5000` | How often due retries are checked |
+| `NSR_WEBHOOK_WORKER_INTERVAL_MS` | `5000` | How often due retries are looked for |
 | `NSR_WEBHOOK_MAX_BATCH_HOUSEHOLDS` | `50` | Households per message |
 | `NSR_WEBHOOK_MAX_MEMBERS` | `50` | Members per household |
 | `NSR_WEBHOOK_MAX_BODY_BYTES` | `2097152` (2 MiB) | Message size |
-| `NSR_WEBHOOK_DELIVERY_FILE` | `<data dir>/<mode>-nsr-deliveries.json` | Delivery state; the audit trail is `<file>.audit.jsonl` |
+| `NSR_WEBHOOK_DELIVERY_FILE` | `<data dir>/<mode>-nsr-deliveries.json` | Deliveries from before PostgreSQL, imported once |
 | `NSR_WEBHOOK_INSECURE_TEST_ENDPOINT` | `false` | Allows `http` for a local mock. Never for the real NSR |
 
 The specification says there is no limit per batch. The limits above are DataBridge's own operational limits (memory, request time, the 30 s proxy timeout). They are not NSR limits and need NSR's agreement (open question 13). Anything over a limit is refused, never truncated.

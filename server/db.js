@@ -150,16 +150,7 @@ async function openDb(url, opts) {
     return rows.map((r) => ({ id: `DB-${r.id}`, at: ms(r.at), actor: r.actor, role: r.role, action: r.action, target: r.target || '', outcome: r.outcome, detail: r.detail || '', origin: r.origin }));
   }
 
-  // ---- retention ----------------------------------------------------------------------------------
-  // Staged row values are removed after the retention period; batch counts, records, deliveries and the
-  // audit log stay.
-  async function purge(days) {
-    const { rowCount } = await q(`DELETE FROM batch_row r USING import_batch b WHERE r.batch_id = b.id AND b.submitted_at < now() - make_interval(days => $1)
-      AND b.status IN ('REJECTED', 'ACKNOWLEDGED', 'LOADED', 'PARTIALLY_LOADED', 'RECONCILED', 'STOPPED')`, [days]);
-    return { rows: rowCount };
-  }
-
-  return { pool, q, tx, migrate, seed, loadConfig, upsertSource, upsertDestination, findUser, audit, listAudit, purge, close: () => pool.end() };
+  return { pool, q, tx, migrate, seed, loadConfig, upsertSource, upsertDestination, findUser, audit, listAudit, close: () => pool.end() };
 }
 
 module.exports = { openDb, hashPassword, checkPassword, DEMO_USERS };

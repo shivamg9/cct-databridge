@@ -2,7 +2,7 @@
 
 Branch `feature/server-etl-pipeline`, from `feature/approval-postgres-etl` (905f086). Requirements come from the build request and *DataBridge ETL architecture* (14 Dec 2026).
 
-**Status: approved on 15 December 2026.**
+**Status: approved on 15 December 2026 and built.** How it runs, the status mapping and retention: [../operations/etl-operations.md](../operations/etl-operations.md). Approval and reconciliation ended up in `review.js` and `load.js` instead of files of their own.
 
 Pipeline: Extract → Landing → Transform → Staging → Approval → Load → Reconcile. Each stage is a server job that reads what the previous stage stored.
 

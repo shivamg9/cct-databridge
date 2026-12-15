@@ -288,6 +288,7 @@ function createTransform({ db, settings, crypt, jobs, mode, nsr }, extract) {
       await transition(db, t, id, 'STOPPED', SYSTEM, { set: { ...set, stop_reason: reason }, detail: reason });
       return;
     }
+    await t('ANALYZE staging.household (batch_id, serial, status, delivery_id), staging.member (batch_id, serial, row_no, record_id, nin_hash, match_key)'); // Load and the approver's page read this batch before autovacuum has seen it
     const hash = (await t('SELECT staging.batch_hash($1) AS h', [id])).rows[0].h;
     await transition(db, t, id, 'TRANSFORMED', SYSTEM, { set: { ...set, batch_hash: hash }, detail: `${c.valid_households} households (${c.valid_members} people) ready, ${c.held_households} households held` });
     await transition(db, t, id, 'PENDING_APPROVAL', SYSTEM);

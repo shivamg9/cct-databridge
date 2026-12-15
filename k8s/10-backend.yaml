@@ -5,7 +5,7 @@ metadata:
   namespace: cct-databridge
   labels: { app.kubernetes.io/name: cct-databridge, app.kubernetes.io/component: backend }
 spec:
-  # JSON-file store on a RWO volume: exactly one replica, and Recreate so two pods never share the file.
+  # Console sessions are in memory and the volumes are RWO: one replica, and Recreate so two pods never share them.
   replicas: 1
   strategy: { type: Recreate }
   selector:
@@ -74,17 +74,20 @@ spec:
             failureThreshold: 3
           resources:
             requests: { cpu: 100m, memory: 128Mi }
-            limits: { cpu: 500m, memory: 256Mi }
+            limits: { cpu: "1", memory: 512Mi }     # checking a large file is CPU work; about 180 MB at 100,000 rows
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
             capabilities: { drop: ["ALL"] }
           volumeMounts:
             - { name: data, mountPath: /data }
+            - { name: files, mountPath: /data/files }
             - { name: tmp, mountPath: /tmp }
       volumes:
         - name: data
           persistentVolumeClaim: { claimName: databridge-data }
+        - name: files
+          persistentVolumeClaim: { claimName: databridge-files }
         - name: tmp
           emptyDir: {}
 ---

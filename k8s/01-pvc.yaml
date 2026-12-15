@@ -1,4 +1,4 @@
-# Backend record store (one JSON file). ReadWriteOnce: only one backend pod may run at a time.
+# Data from versions before PostgreSQL; read once. ReadWriteOnce: only one backend pod may run at a time.
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
@@ -10,3 +10,17 @@ spec:
     requests:
       storage: 1Gi
   storageClassName: nfs-csi      # cluster default (NFS on 172.31.58.104:/srv/nfs/openg2p)
+---
+# Uploaded files (DATABRIDGE_FILE_STORE_PATH). Size it for the files of one retention period:
+# uploads per month x file size. Several backend pods would need ReadWriteMany here.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: databridge-files
+  namespace: cct-databridge
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 10Gi
+  storageClassName: nfs-csi

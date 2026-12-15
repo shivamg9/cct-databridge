@@ -6,7 +6,23 @@ const os = require('node:os');
 const path = require('node:path');
 const skip = URL_ ? false : 'TEST_DATABASE_URL not set';
 
+// node --test runs the files side by side, and they share one database. Each process holds this lock until it ends.
+let held = null;
+function exclusive() {
+  if (!held) {
+    held = (async () => {
+      const { Client } = require('pg');
+      const c = new Client({ connectionString: URL_, keepAlive: true });
+      await c.connect();
+      await c.query("SELECT pg_advisory_lock(hashtext('databridge-tests'))");
+      c.connection.stream.unref();
+    })();
+  }
+  return held;
+}
+
 async function wipe(prepare) {
+  await exclusive();
   const { Client } = require('pg');
   const c = new Client({ connectionString: URL_ });
   await c.connect();
@@ -75,4 +91,4 @@ function pageFetch(w, base) {
   });
 }
 
-module.exports = { skip, openFresh, startServer, pageFetch };
+module.exports = { skip, exclusive, openFresh, startServer, pageFetch };

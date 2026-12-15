@@ -2,7 +2,7 @@
 
 Two REST endpoints let OpenG2P send records to CCT DataBridge (push) and fetch records from it (pull). This is the full reference; the short version for the OpenG2P developer is [openg2p-handoff.md](openg2p-handoff.md).
 
-> **Prototype status.** A local Node service with a JSON-file store. It is not connected to any OpenG2P deployment. Field rules come from `NSR_Registry_Build_Sheet.xlsx`, whose mandatory flags are still proposals.
+> **Prototype status.** A Node service, with PostgreSQL or (demo only) a JSON file. It is not connected to any OpenG2P deployment. Field rules come from `NSR_Registry_Build_Sheet.xlsx`, whose mandatory flags are still proposals.
 
 ## Endpoints
 
@@ -145,30 +145,11 @@ sudo ufw allow from <deploy-IP-or-subnet> to any port 8080 proto tcp   # Linux
 
 Do not expose the port to the public internet.
 
-## 5. Storage: JSON file now, database later
+## 5. Storage
 
-The store is one JSON file, loaded into memory at start and rewritten in full on every change (written to a temporary file, then renamed). That is fine for integration testing. It is not production storage:
+**With `DATABASE_URL`** (required for anything but a demo), a pushed record joins an open API batch of its key. The answer carries `batch_id`. The batch closes after `api_batch_idle_minutes` without a push, or at `api_batch_max_rows`; it is then checked and approved like an uploaded file, and only then sent. The submitter is `api:<key level>`, so any approver can decide. `GET /api/v1/records` returns approved and loaded records only, so a record does not appear in a pull right after its push. `push_api_mode=disabled` answers `403 PUSH_DISABLED`. See [../operations/etl-operations.md](../operations/etl-operations.md).
 
-| Limitation | Effect |
-|---|---|
-| Single process only | Two instances on the same file would overwrite each other's changes |
-| Whole file rewritten per change | Writes slow down as the store grows; suitable for thousands of records, not millions |
-| Everything held in memory | Memory grows with the store |
-| No encryption at rest | Personal data sits in plain text on disk; the host's disk encryption is the only protection |
-| No history | An update replaces the record; only the version number shows it changed |
-| No backup or retention | Deleting the file deletes everything; the sheet's retention policy is not applied |
-| Timestamp paging | Records changed in the same millisecond as the watermark could be skipped by `updated_since` |
-
-**To move to a database** (for example the platform's PostgreSQL), replace `createStore` in `server/records.js`. The HTTP contract does not change.
-
-1. Create a table:
-   - `internal_record_id` as the primary key
-   - `record` (JSONB) for the fields
-   - `version`, `content_hash`, `origin`, `last_changed_by`, `received_at`, `updated_at`
-   - an index on `(updated_at, internal_record_id)`
-2. Push becomes one `INSERT … ON CONFLICT (internal_record_id) DO UPDATE … WHERE content_hash <> excluded.content_hash`. This keeps "identical repeat = no-op" safe under concurrent requests.
-3. Pull uses keyset paging, `WHERE (updated_at, internal_record_id) > (:since, :last_id)`, instead of page numbers. This fixes the same-millisecond gap.
-4. Encrypt sensitive columns or the volume, move the access log to the audit store, and add a history table if earlier versions must be kept.
+**Without a database** (demo only) the store is one JSON file, held in memory and rewritten on each change: one process, no encryption, no history. Nothing can be sent to the NSIPA Registry from it.
 
 ## 6. Contract check against the Excel sheet
 

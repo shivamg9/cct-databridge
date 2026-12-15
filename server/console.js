@@ -99,7 +99,7 @@ function createConsole({ db, log, settings, nsrCfg, pipeline }) {
     validation_ref: r.validation_ref, sim: r.sim || {}, status: r.status,
     counts: { received: r.rows_uploaded, passed: r.rows_passed, issues: r.rows_with_issues, excluded: r.rows_excluded },
     submitted_by: r.submitted_by, submitted_at: iso(r.submitted_at), decided_by: r.decided_by, decided_at: iso(r.decided_at), decision_reason: r.decision_reason || '',
-    rule_version: r.rule_version, batch_hash: r.batch_hash, reject_route: r.reject_route, stop_reason: r.stop_reason, report: r.report, parent_batch_id: r.parent_batch_id, origin: r.origin, stage_counts: r.stage_counts,
+    rule_version: r.rule_version, batch_hash: r.batch_hash, reject_route: r.reject_route, stop_reason: r.stop_reason, report: r.report, parent_batch_id: r.parent_batch_id, origin: r.origin, stage_counts: r.stage_counts, purged: r.purged,
     transfer_ref: r.transfer_ref, transferred_by: r.transferred_by, transferred_at: iso(r.transferred_at), transfer_result: r.transfer_result,
   });
   const actor = (s) => ({ actor: s.email, role: s.role, origin: 'console' });
@@ -202,6 +202,7 @@ function createConsole({ db, log, settings, nsrCfg, pipeline }) {
   async function rejects(s, id) {
     need(s, 'run.start');
     const b = await batchRow(db.q, id);
+    if (b.purged.rejects) throw new ConsoleError(410, 'REMOVED', `The held households were removed on ${b.purged.rejects.slice(0, 10)}, after the retention period.`);
     await db.audit({ ...actor(s), action: 'REJECTS_DOWNLOADED', target: id, detail: 'Held households, as received' });
     return { download: pipeline.review.rejectsCsv(b), name: `${id}-rejects.csv` };
   }

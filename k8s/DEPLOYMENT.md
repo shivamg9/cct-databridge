@@ -16,8 +16,9 @@ Browser ──HTTPS──▶ 13.233.236.183 = nginx front proxy "pritunl" (172.3
 | File | What it creates |
 |---|---|
 | `00-namespace.yaml` | Namespace `cct-databridge` (Pod Security `restricted`) |
-| `01-pvc.yaml` | 1Gi `nfs-csi` volume for the backend record store |
+| `01-pvc.yaml` | `nfs-csi` volumes: 1Gi for data from earlier versions, 10Gi for uploaded files |
 | `02-nsr-config.yaml` | ConfigMap `databridge-nsr-config`: NSR webhook settings, **off** (`NSR_WEBHOOK_ENABLED: "false"`) |
+| `03-etl-config.yaml` | ConfigMap `databridge-etl-config`: pipeline settings with their defaults |
 | `10-backend.yaml` | Backend Deployment (1 replica, `Recreate`) + Service `backend` |
 | `20-frontend.yaml` | Frontend Deployment (1 replica) + Service |
 | `30-virtualservice.yaml` | Istio VirtualService on the existing `dev/internal` gateway |
@@ -25,10 +26,11 @@ Browser ──HTTPS──▶ 13.233.236.183 = nginx front proxy "pritunl" (172.3
 | `kustomization.yaml` | Ties the files together and sets the image names |
 | `proxy/databridge.conf` | nginx site for the front proxy (not applied by kustomize; see step 8) |
 
-The Secret `databridge-secrets` (API key) is created by hand in step 4 and is never stored in git.
+The Secrets `databridge-secrets` (API key) and `databridge-db` (database address, encryption key) are created by hand in step 4 and are never stored in git.
 
 Design notes:
-- The backend stores records in one JSON file, so it must stay at **1 replica** (`Recreate` strategy, RWO volume). Do not scale it.
+- Records are in PostgreSQL, uploaded files on the volume `databridge-files`. Keep **1 replica** (`Recreate` strategy): console sessions are in memory and the volumes are RWO.
+- Without the Secret `databridge-db` the pod still starts, but only as the browser demo: no pipeline, and nothing can be sent.
 - The Service is named `backend` because the frontend image's `nginx.conf` proxies to `http://backend:8080`.
 - Demo mode is fixed (`DATABRIDGE_MODE=demo`): synthetic records only.
 - `DATABRIDGE_UNMASKED_PULL: "true"` in `10-backend.yaml`: pull returns the stored synthetic values (`"view": "full"`); the API key is still required. Set it to `"false"` for masked pulls. The backend refuses to start if this is combined with integration mode.
@@ -90,6 +92,16 @@ k apply -f ~/cct-databridge-k8s/00-namespace.yaml
 ```
 ```bash
 k -n cct-databridge create secret generic databridge-secrets --from-literal=DATABRIDGE_API_KEY="$(openssl rand -base64 24 | tr '+/' '-_' | tr -d '=')"
+```
+
+The database needs its own login role and an empty database (PostgreSQL 14+); the tables are created at the first start. Keep a copy of the encryption key in the vault: without it the stored values cannot be read.
+
+```bash
+read -rs DB_URL     # postgres://databridge:<password>@<host>:5432/databridge
+PII_KEY="$(openssl rand -base64 32 | tr '+/' '-_' | tr -d '=')"
+k -n cct-databridge create secret generic databridge-db --from-literal=DATABASE_URL="$DB_URL" --from-literal=DATABRIDGE_PII_KEY="$PII_KEY"
+echo "$PII_KEY"     # store it in the vault, then clear the screen
+unset DB_URL PII_KEY
 ```
 
 ## Step 5. Deploy
@@ -160,7 +172,7 @@ curl -s -X POST https://databridge.openg2p.dpiforall.com/api/v1/records -H "X-AP
 curl -s "https://databridge.openg2p.dpiforall.com/api/v1/records?page_size=5" -H "X-API-Key: $KEY"
 ```
 
-Expected: health `ok`; first push `201` (`CREATED`), a repeat `200` (`UNCHANGED`); pull returns `"view": "full"`, 145 fields per record and unmasked synthetic values (`"nin": "99000001035"`); 31 records in total (30 seeded + the sample).
+Expected: health `ok`; first push `201` (`CREATED`) with a `batch_id`, a repeat `200` (`UNCHANGED`). Pull returns approved and loaded records only, so the pushed sample appears after its batch is approved; with `"view": "full"`, 145 fields per record and unmasked synthetic values.
 
 The Postman collection in `postman/` runs all of these checks (environment "CCT DataBridge - Live", `expected_view` = `full`).
 

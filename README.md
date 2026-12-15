@@ -19,12 +19,12 @@ The console is written for government operators. It is concise and uses standard
 - **Technical details on request.** Raw codes, trace IDs, idempotency keys and delivery responses appear only in collapsed "Technical details" sections. These are shown to administrators, data quality analysts and auditors. Hiding them is a presentation choice, not a security control; the engine's permission checks are what protect actions.
 - **Four sections.** Home, Data Imports, Transfers and Settings. Operators see the first three; Settings (sources, field mapping, destinations, audit log, access control, and advanced pages such as reconciliation, data quality, lineage and system details) is shown only to administrators, analysts and auditors.
 - **Home.** Records received, records transferred, needs attention, and one action: *Data Imports*.
-- **Data Imports in three steps.** Select Source → Upload or Receive → Review and Submit. Mapping, validation and duplicate checks run automatically ("20 records checked. 18 valid. 2 need correction.").
-- **Approval (maker-checker).** *Review and Submit* sends the validated batch for approval; nothing is written yet. An **Approver** opens it from *Transfers → Awaiting approval*, checks the totals and the rows left out, and approves it or returns it with a reason. Only then can the Operator choose **Transfer to NSIPA Registry**, which runs the normal transfer (and the automatic send, if its keys are entered). The person who sent a batch cannot approve it, a mapping changed after approval blocks the transfer, and each step is in the audit log and the batch's *Download audit report*.
+- **Data Imports in three steps.** Select Source → Upload or Receive → Check and Approve. The server reads, maps, checks and looks for duplicates; the batch page shows each stage as it runs. The browser can be closed once the file has arrived.
+- **Approval (maker-checker).** A checked batch waits for an **Approver**, who sees the counts, why rows were held, possible duplicates and a masked sample, and approves it or returns it with a reason. The person who sent a batch cannot approve it, and nothing reaches the NSIPA Registry without an approval. After it, the server sends the households by itself (`NSR_WEBHOOK_AUTO_SEND=true`) or when the Operator chooses **Transfer to NSIPA Registry** (the default). Each step is in the audit log and the batch's *Download audit report*. See [docs/operations/etl-operations.md](docs/operations/etl-operations.md).
 - **Transfers (Transfer history).** One card per batch, filtered by *All batches*, *Awaiting approval*, *Needs attention* (including returned batches) and *Sent to NSIPA Registry*. Each transfer opens as a short summary; the full diagnostics are under *Advanced Details* for authorised roles.
 - **Sign in** with one of three demo accounts: `operator@databridge.com` / `Operator@123`, `approver@databridge.com` / `Approver@123`, `admin@databridge.com` / `Admin@123`. The Approver sees Home and Transfers only.
 
-> **Everything external is simulated.** No NASSCO, state registry or OpenG2P system is contacted. All people and identifiers are synthetic: NINs start with `99`, and every record carries `synthetic = true`. The browser engine stands in for the backend.
+> **Without a database everything is simulated** (marked *Demo only* in the header). With one, files, checks, approvals and transfers are real and run on the server; source registries are still simulated. All people and identifiers are synthetic: NINs start with `99`, and every record carries `synthetic = true`.
 
 ## Run it
 
@@ -48,7 +48,7 @@ node --test                                                  # engine, terminolo
 #   TEST_DATABASE_URL=postgres://databridge:<password>@localhost:5432/databridge_test node --test
 ```
 
-`node --test` with no argument finds `tests/*.test.js` on Node 18–22. Avoid `node --test tests/`: from Node 21 it treats `tests/` as a file and fails. The 9 UI tests need jsdom and are reported as skipped without it.
+`node --test` with no argument finds `tests/*.test.js` on Node 18–22. Avoid `node --test tests/`: from Node 21 it treats `tests/` as a file and fails. The UI tests need jsdom and the PostgreSQL tests need `TEST_DATABASE_URL`; without them they are reported as skipped.
 
 ## Run with Docker Desktop (local demo)
 
@@ -60,9 +60,9 @@ Two containers on one Compose network, and PostgreSQL:
 | `backend` | `node:22-alpine` | `node server/api.js --seed-demo`, demo mode | Compose network only; no host port |
 | PostgreSQL | your local server (or `docker-compose.postgres.yml`) | Configuration, import batches, users, outbox, deliveries, audit log | `DATABASE_URL_DOCKER` in `.env` |
 
-**What is saved.** With a database, sign-in, sources, field mappings, the destination, import batches (with every staged row), approvals, transfer results, the NSIPA outbox and deliveries, and the audit log are stored in PostgreSQL ([server/db/migrations/](server/db/migrations/)). A rename or a new mapping is there after a refresh and for every user. The pipeline steps themselves (parse, map, validate, transfer) still run in the browser on the approved rows; the demo transfer history before your first import is simulated.
+**What is saved.** With a database, everything is in PostgreSQL ([server/db/migrations/](server/db/migrations/)), in five schemas: `control` (batches, events, settings, users, sources, mappings, messages, audit log), `landing` (rows as received, write-once), `staging` (checked households), `rejects` (held households with the reasons) and `loaded` (every record version sent, permanent). Uploaded files are kept in the file store (`/data/files`). Personal values are encrypted when `DATABRIDGE_PII_KEY` is set.
 
-**One file at a time.** DataBridge checks each file on its own, including duplicates inside that file. It never compares a batch with earlier batches or other sources, and it sends every approved batch, even rows sent before. Finding the same person across batches is the NSIPA Registry's job.
+**Duplicates.** The same file is not taken twice, even renamed. People are compared by NIN inside the file, with everybody already loaded or approved, and with other waiting batches (a warning). People without a NIN are compared by name, birth date and LGA, and a person decides.
 
 **Prerequisites:** Docker Desktop running (Linux containers), Node 18+ on the host to generate a key, and PostgreSQL 14+ with a database and login role for DataBridge (the tables are created on first start).
 
@@ -120,23 +120,23 @@ docker compose down -v
 **Limitations of the local demo**
 
 - Plain HTTP on localhost. There is no TLS, and the API key travels unencrypted (acceptable only on this machine).
-- One backend process. Sessions are held in its memory, so a restart signs everyone out. The record and delivery stores keep a copy in memory and write changes to PostgreSQL in the background.
-- Staged row values are removed after `landing_retention_days` (30; a Platform Admin can change it). Batch counts, records, deliveries and the audit log stay; the audit log cannot be changed (a database trigger refuses it).
-- The console needs internet access for Excel parsing (SheetJS from cdnjs) and for the System Details diagrams (Mermaid). CSV uploads and demo files work offline.
+- One backend process for the console: sessions are held in its memory, so a restart signs everyone out. Background work goes on where it stopped.
+- Values are removed after the retention periods in Pipeline Settings ([docs/operations/etl-operations.md](docs/operations/etl-operations.md)). Loaded records, batches, messages and the audit log stay; the audit log cannot be changed (a database trigger refuses it).
+- The System Details diagrams (Mermaid), and Excel files in demo mode (SheetJS), are loaded from the internet. With a database the server reads Excel files itself.
 - No OpenG2P, NASSCO or state registry is contacted. Everything is synthetic.
 
 ## OpenG2P push and pull API
 
-A small local REST service lets OpenG2P push records to DataBridge and pull records from it. It uses Node built-ins only, with no install.
+A REST service lets OpenG2P push records to DataBridge and pull records from it.
 
 ```bash
 node server/api.js --seed-demo      # http://127.0.0.1:8080/api/v1/records
 ```
 
-- `POST /api/v1/records` takes one record. It creates or updates it by `internal_record_id`, and an identical repeat returns `UNCHANGED`.
-- `GET /api/v1/records?page=&page_size=&updated_since=&changed_by=` returns records, paged. Every record lists all 145 build-sheet fields, in sheet order; a field with no stored value is `null`.
+- `POST /api/v1/records` takes one record. It creates or updates it by `internal_record_id`, and an identical repeat returns `UNCHANGED`. With a database the record joins an API batch (`batch_id` in the answer) that is checked and approved like a file; `push_api_mode=disabled` refuses pushes.
+- `GET /api/v1/records?page=&page_size=&updated_since=&changed_by=` returns records, paged; with a database only approved and loaded ones. Every record lists all 145 build-sheet fields, in sheet order; a field with no stored value is `null`.
 
-Fields are validated against the build-sheet schema (`prototype/schema.js`), using the engine's own `validateCanonical` rules. Records are stored in one JSON file. `--seed-demo` preloads 30 synthetic records produced by the existing ingestion pipeline.
+Fields are validated against the build-sheet schema (`prototype/schema.js`), using the engine's own `validateCanonical` rules. Without a database, records are stored in one JSON file, and `--seed-demo` preloads 30 synthetic records; with one, records enter only through batches.
 
 Four safety rules apply:
 
@@ -149,13 +149,13 @@ See [docs/api/openg2p-handoff.md](docs/api/openg2p-handoff.md) (the short handof
 
 ## Sending households to the OpenG2P NSR (outbound webhook)
 
-DataBridge can send households to the NSR Household Register through `POST /partner/ingest_data` (spec: [docs/architecture/CCT_DataBridge_NSR_Webhook_Specification.md](docs/architecture/CCT_DataBridge_NSR_Webhook_Specification.md)). It groups member records by `nsr_household_serial`, checks the household (consent, head, member count, duplicates, conflicting values), maps it to the NSR form fields, and only sends after an operator previews it and confirms.
+DataBridge can send households to the NSR Household Register through `POST /partner/ingest_data` (spec: [docs/architecture/CCT_DataBridge_NSR_Webhook_Specification.md](docs/architecture/CCT_DataBridge_NSR_Webhook_Specification.md)). It groups member records by `nsr_household_serial`, checks the household (consent, head, member count, duplicates, conflicting values), maps it to the NSR form fields, and sends it only as part of a batch that a second person approved.
 
-- **Off by default** (`NSR_WEBHOOK_ENABLED=false`): preview works, nothing is sent. The base `docker-compose.yml` fixes it off; `docker-compose.nsr-mock.yml` turns it on against a local mock only.
+- **Off by default** (`NSR_WEBHOOK_ENABLED=false`): preview works, nothing is sent. It needs a database, because only households of an approved batch can be sent. `docker-compose.nsr-mock.yml` turns it on against a local mock only.
 - **API**: `/api/v1/nsr/config`, `/households`, `/preview`, `/submit`, `/submit/batch`, `/deliveries[/{id}[/retry|/reconcile]]`. Submitting needs a separate key (`DATABRIDGE_NSR_SUBMIT_KEY`) and an `X-Operator-Id`.
-- **Console**: Transfers → Send to NSR. It lists records on the server. Data Imports runs in the browser, so its records reach the server through **Save to Server** on the finished transfer, or when you Connect or Refresh on Send to NSR. Reloading the page before that loses them. To load a sheet without the console: `node scripts/load-households-csv.js docs/samples/nsr-test-households.csv --url <base url>`.
-- **Automatic send** (`NSR_WEBHOOK_AUTO_SEND=true`, off by default): with the keys entered on the approved batch, **Transfer to NSIPA Registry** saves it and queues its households. The server sends them in the background in batches, and skips any household that is blocked or already sent. Send History on Transfers → Send to NSR lists every send with its timestamps, and can be downloaded as CSV.
-- **Never sent on its own**: not at startup, not on seed, push or pull. Uncertain outcomes are reconciled by a person, never resent blindly.
+- **Console**: the batch page shows the transfer and the messages that need a person; *Transfers → Sent to NSIPA Registry* lists every message. No keys are entered in the browser. To try it: `node scripts/make-households.js 4000 households-4000.csv`, then upload the file.
+- **Automatic send** (`NSR_WEBHOOK_AUTO_SEND=true`, off by default): sending starts with the approval. `NSR_SEND_CONCURRENCY` messages go out at the same time. A household with a member who was loaded in the meantime goes back to the approver.
+- **Never sent without an approval**, by any setting or route. Uncertain outcomes are reconciled by a person, never resent blindly.
 - **Real NSR**: a single synthetic household reached the NSR Household intake form on 5 Nov 2026 (`docker-compose.nsr-real.yml` points the local stack at it). Batches are not yet proven there. Open questions for the NSR team (signature, authentication, commit status, code values, defaults) are listed in the integration reference.
 
 Docs: [nsr-webhook-integration.md](docs/api/nsr-webhook-integration.md) (reference and open questions), [nsr-field-mapping.md](docs/api/nsr-field-mapping.md) (all 202 NSR fields, generated from `server/integrations/nsr/mapping.json`), [nsr-delivery-operations.md](docs/operations/nsr-delivery-operations.md), [nsr-deployment-runbook.md](docs/operations/nsr-deployment-runbook.md).
@@ -187,7 +187,7 @@ curl -s -X POST http://127.0.0.1:8090/__mock/reset       # clear received messag
 docker compose -f docker-compose.yml -f docker-compose.nsr-mock.yml down && docker compose up -d
 ```
 
-Mock deliveries are stored apart from the normal ones (`/data/mock-nsr-deliveries.json`). The Local and Live Postman environments skip the submit requests (`nsr_submit_allowed` is empty), so running them never sends anything.
+The Local and Live Postman environments skip the submit requests (`nsr_submit_allowed` is empty), so running them never sends anything.
 
 **A successful mock delivery does not prove that the real NSR registry accepted or committed the data.** It proves the request DataBridge builds (URL, query parameters, envelope, grouping, mapping) and DataBridge's own handling of each response. Even against the real NSR, an `ACK` only means NSR received the message (`registry_commit: NOT_CONFIRMED`); the household has to be checked in the NSR Household Register.
 
@@ -212,28 +212,28 @@ Pending before connecting to the real NSR (details in [nsr-webhook-integration.m
 6. **S13, replication delayed.** Records are written to Master Registry 1 but Master Registry 2 lags. Advanced Details shows *Replication pending*, then *Replication delayed* after 60 s. Press **+3 min** and replication is confirmed.
 7. **S06, duplicates in file.** Duplicates are held back, and a `=HYPERLINK(...)` cell is highlighted in the preview and rejected.
 8. **S18, malicious upload.** A file named `.xlsx` that is actually HTML is quarantined and never parsed.
-9. **Operator journey.** As Transfer operator: **Data Imports** → NASSCO National Social Registry → *Sample Files → Duplicates* → **Send for Approval**. Sign in as the Approver → **Review** → **Approve batch**. Sign in as the Operator again → open the batch → **Transfer to NSIPA Registry** → **Done**. Then **Transfers → Needs Attention** (*Retry*, *Reconcile*, *View*, *Mark Reviewed*). As an administrator, open **Settings** for sources, mapping, lineage and reconciliation.
+9. **Operator journey** (with a database). As Transfer operator: **Data Imports** → NASSCO National Social Registry → choose a file → the batch page shows the checks. Sign in as the Approver → **Review** → **Approve batch**. Sign in as the Operator again → open the batch → **Transfer to NSIPA Registry**, unless sending is automatic. As an administrator, open **Settings** for sources, mapping, Pipeline Settings and the audit log.
 
 ## What is implemented vs simulated
 
 | Area | In this prototype |
 |---|---|
 | Canonical schema (145 fields), code lists, field dictionary, template | **Implemented**, generated from the build sheet; count verified at build and at load |
-| Mapping engine: 15 transforms, validation of mapping, test on sample, versioned publish | **Implemented** (browser) |
+| Mapping engine: 15 transforms, validation of mapping, test on sample, versioned publish | **Implemented** (one copy of the rules, used by the server and the demo) |
 | Canonical validation (required, conditional, regex, range, code list, dates, formula cells) | **Implemented** |
-| CSV parsing; XLSX parsing (SheetJS, values only) | **Implemented** in the browser; files never leave it |
+| CSV and XLSX parsing | **Implemented** on the server as a stream; in demo mode in the browser |
 | Upload checks: name sanitising, extension allow-list, size, signature, MIME | **Implemented**; AV scan is **not** |
 | SSRF guard for source URLs; vault-reference-only credentials | **Implemented** as config validation |
-| De-duplication (in-batch, cross-source NIN match → review, same-source update) | **Implemented**, simple rules; real match keys are an open decision |
+| De-duplication (same file, loaded, approved, waiting batches, people without a NIN) | **Implemented** on the server |
 | Idempotent delivery, retry with exponential backoff + full jitter, dead letters, retry exhaustion | **Implemented** against a **simulated** SR1 store |
 | Unknown outcome + reconciliation by idempotency key | **Implemented** against the simulated store |
 | SR2 replication lag / failure / re-sync | **Simulated** |
 | Source APIs (pagination, 401, 429, timeout, schema drift) | **Mock adapters** |
 | RBAC (6 roles, 13 permissions), audit log, payload access with justification | **Implemented** in the engine (no real IdP) |
-| Encryption, KMS, Vault, TLS/mTLS | **Not implemented.** Designed and shown as references only |
-| OpenG2P push/pull REST API (`server/`) | **Implemented** as a local Node service with a JSON-file store; not connected to any OpenG2P deployment |
-| Outbound NSR webhook (`server/integrations/nsr/`) | **Implemented**, tested against a mock only; off by default until the NSR team confirms the open questions |
-| Backend service, database, queue | **Not built.** The engine module is the reference logic for the FastAPI + Celery service |
+| Encryption at rest of personal values and files | **Implemented** (`DATABRIDGE_PII_KEY`). KMS, Vault, key rotation and mTLS are **not** |
+| OpenG2P push/pull REST API (`server/`) | **Implemented**; not connected to any OpenG2P deployment |
+| Outbound NSR webhook (`server/integrations/nsr/`) | **Implemented**; off by default until the NSR team confirms the open questions |
+| Pipeline: upload, landing, checks, approval, load, reconcile, retention (`server/etl/`) | **Implemented** in Node with a job queue in PostgreSQL |
 
 ## Project layout
 
@@ -241,7 +241,7 @@ Pending before connecting to the real NSR (details in [nsr-webhook-integration.m
 cct-databridge/
   Dockerfile           backend image (node:22-alpine, demo mode, /data volume)
   docker/              frontend.Dockerfile (nginx:alpine) and nginx.conf (serves prototype/, proxies /api/)
-  docker-compose.yml   local stack; .env.example lists the one setting (DATABRIDGE_API_KEY)
+  docker-compose.yml   local stack; every setting is in .env.example
   prototype/
     index.html         shell, styles, injected Mermaid diagrams
     app.js             UI (vanilla JS, escaped templating); demo pages without a database
@@ -250,15 +250,16 @@ cct-databridge/
     engine.js          simulation engine: pure logic, runs in browser and Node
     schema.js          GENERATED canonical schema + code lists
   server/
-    api.js             push/pull REST API for OpenG2P (Node built-ins)
-    records.js         schema-driven validation, upsert, paging, JSON-file store
+    api.js             HTTP server: push/pull API, NSR routes, startup
+    console.js         API of the console (/api/v1/console): sign-in, uploads, batches, decisions, settings
+    db.js, db/migrations/  PostgreSQL: tables, seed, audit
+    etl/               the pipeline: one file per stage, plus statuses, settings, jobs, encryption, file store
+    records.js         schema-driven validation, paging, JSON-file store (demo without a database)
     integrations/nsr/  outbound NSR webhook: mapping.json, mapper, envelope, client, delivery store and service
   scripts/build.py     build sheet → schema/docs/templates; diagrams → index.html
-  tests/engine.test.js 26 tests covering every failure path below
-  tests/ui-terms.test.js 11 tests: labels for every code, status and audit action; navigation and statuses
-  tests/ui-flow.test.js 9 jsdom tests of the operator flow, admin pages and Send to NSR (skipped if jsdom is not installed)
-  tests/api.test.js    21 tests: status codes, validation, duplicates, paging, keys, modes, masking, direction, 145-field records, demo unmasked pull
-  tests/nsr.test.js    28 tests: NSR mapping vs the specification, grouping, payload, delivery outcomes, retries, persistence, security
+  tests/               node --test; etl-*.test.js and db.test.js need TEST_DATABASE_URL, ui-*.test.js need jsdom
+  scripts/make-households.js  synthetic households in the import template
+  scripts/bench-etl.js  times every stage against PostgreSQL and a stub registry
   scripts/build-postman.js  postman/ collection and environments; field list taken from prototype/schema.js
   scripts/build-nsr-mapping-doc.js  docs/api/nsr-field-mapping.md from mapping.json
   scripts/nsr-mock-server.js  mock NSR /partner/ingest_data for tests and docker-compose.nsr-mock.yml
