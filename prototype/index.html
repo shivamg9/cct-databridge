@@ -1,3 +1,4 @@
+<meta charset="utf-8">
 <title>DataBridge</title>
 <meta name="claude:viewport-fit-sides" content="cover">
 <style>
@@ -221,6 +222,7 @@ table.t { width: 100%; table-layout: fixed; font-size: 13.5px; }
 table.t th { text-align: left; font-size: 12px; font-weight: 600; color: var(--muted); padding: 0 14px; height: 42px; border-bottom: 1px solid var(--line); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; background: var(--surface); }
 table.t th button { background: none; border: 0; padding: 0; font: inherit; color: inherit; cursor: pointer; }
 table.t td { padding: 0 14px; height: 52px; border-bottom: 1px solid var(--line-soft); vertical-align: middle; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+table.t td.wrap { white-space: normal; height: auto; padding-block: 8px; overflow-wrap: anywhere; }
 table.t td > .btns { flex-wrap: nowrap; }
 table.t td input, table.t td select { min-height: 34px; padding: 4px 8px; width: 100%; }
 table.t td input[type=checkbox] { width: auto; min-height: 0; }
@@ -1870,4 +1872,5 @@ flowchart TB
 <script src="schema.js"></script>
 <script src="engine.js"></script>
 <script src="ui-terms.js"></script>
+<script src="server-ui.js"></script>
 <script src="app.js"></script>

@@ -215,7 +215,7 @@
   const NAV = [['home', 'Home'], ['ingest', 'Data Imports'], ['runs', 'Transfers'], ['settings', 'Settings']];
   const SETTINGS_ROLES = ['PLATFORM_ADMIN'];
   const SETTINGS_GROUPS = [
-    ['Configuration', [['sources', 'Sources'], ['mapping', 'Field Mapping'], ['destinations', 'Destinations']]],
+    ['Configuration', [['sources', 'Sources'], ['mapping', 'Field Mapping'], ['destinations', 'Destinations'], ['system', 'Pipeline Settings']]],
     ['Governance', [['audit', 'Audit Log'], ['security', 'Access Control']]],
     ['Advanced', [['recon', 'Reconciliation'], ['errors', 'Exception Log'], ['quality', 'Data Quality'], ['lineage', 'Data Lineage'], ['architecture', 'System Details']]],
   ];

@@ -2003,6 +2003,34 @@
           ]
         },
         {
+          "name": "Asset server-ui.js",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/server-ui.js",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "server-ui.js"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status 200', () => pm.response.to.have.status(200));",
+                  "pm.test('JavaScript', () => pm.expect(pm.response.headers.get('Content-Type')).to.include('javascript'));"
+                ]
+              }
+            }
+          ]
+        },
+        {
           "name": "Asset engine.js",
           "request": {
             "method": "GET",

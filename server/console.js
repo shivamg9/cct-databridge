@@ -134,7 +134,7 @@ function createConsole({ db, log, settings, nsrCfg, pipeline }) {
   }
 
   async function detail(s, id) {
-    if (!['run.start', 'batch.approve', 'report.download'].some((p) => can(s.role, p))) need(s, 'batch.approve');
+    seeBatches(s);
     const row = await batchRow(db.q, id), b = meta(row);
     const [view, load, map, hist] = await Promise.all([
       pipeline.review.view(row),
@@ -240,13 +240,44 @@ function createConsole({ db, log, settings, nsrCfg, pipeline }) {
     return readSettings(s);
   }
 
+  // ---- lists for the console --------------------------------------------------------------------------
+  const CAN_SEE = ['run.start', 'batch.approve', 'report.download'];
+  const seeBatches = (s) => { if (!CAN_SEE.some((p) => can(s.role, p))) need(s, 'batch.approve'); };
+  // Batches that wait for a person: returned for correction and not corrected yet, households to decide, messages
+  // to settle, or counts that do not add up.
+  const ATTENTION = `(b.status = 'RETURNED_FOR_REVIEW' OR b.report->>'balanced' = 'false'
+    OR (b.status = 'REJECTED' AND NOT EXISTS (SELECT 1 FROM control.import_batch c WHERE c.parent_batch_id = b.id))
+    OR (b.status = 'LOADING' AND EXISTS (SELECT 1 FROM control.nsr_delivery d WHERE d.batch_id = b.id AND d.status IN ('DELIVERY_FAILED', 'CONFIRMATION_PENDING'))))`;
+  async function listBatches(s, q) {
+    seeBatches(s);
+    const size = Math.min(200, Math.max(1, Math.floor(Number(q.page_size)) || 50)), page = Math.max(1, Math.floor(Number(q.page)) || 1);
+    const where = `($1::text IS NULL OR b.status = $1)${q.view === 'attention' ? ` AND ${ATTENTION}` : ''}`;
+    const [total, rows] = await Promise.all([
+      db.q(`SELECT count(*)::int AS n FROM control.import_batch b WHERE ${where}`, [q.status || null]),
+      db.q(`SELECT * FROM control.import_batch b WHERE ${where} ORDER BY submitted_at DESC, id DESC LIMIT $2 OFFSET $3`, [q.status || null, size, (page - 1) * size]),
+    ]);
+    return { items: rows.rows.map(meta), total: total.rows[0].n, page, page_size: size };
+  }
+  async function summary(s) {
+    seeBatches(s);
+    const [b, l, d] = await Promise.all([
+      db.q(`SELECT count(*)::int AS batches, COALESCE(sum(rows_uploaded), 0)::int AS received, (count(*) FILTER (WHERE b.status = 'PENDING_APPROVAL'))::int AS awaiting_approval, (count(*) FILTER (WHERE ${ATTENTION}))::int AS attention FROM control.import_batch b`),
+      db.q('SELECT count(*)::int AS n FROM loaded.record'),
+      db.q('SELECT count(*)::int AS n FROM control.nsr_delivery'),
+    ]);
+    return { ...b.rows[0], transferred: l.rows[0].n, deliveries: d.rows[0].n };
+  }
+  // Send history, for the signed-in person.
+  async function deliveries(s, q) { need(s, 'nsr.preview'); return pipeline.loader.list(q); }
+
   async function bootstrap(s) {
     const [config, batches, audit] = await Promise.all([
       db.loadConfig(),
       db.q('SELECT * FROM import_batch ORDER BY submitted_at DESC LIMIT 500'),
       can(s.role, 'audit.view') ? db.listAudit({ limit: 500 }) : [],
     ]);
-    return { user: { email: s.email, name: s.name, role: s.role }, ...config, batches: batches.rows.map(meta), audit };
+    return { user: { email: s.email, name: s.name, role: s.role }, ...config, batches: batches.rows.map(meta), audit,
+      ui: { poll_ms: settings.infra.DATABRIDGE_UI_POLL_MS, upload_max_bytes: settings.infra.DATABRIDGE_UPLOAD_MAX_BYTES, upload_types: settings.infra.DATABRIDGE_UPLOAD_TYPES } };
   }
 
   // Audit entries the console makes itself (validation runs, reports, transfers). The actor is the session's.
@@ -272,6 +303,9 @@ function createConsole({ db, log, settings, nsrCfg, pipeline }) {
     ['POST', /^\/uploads$/, true, (s, b, p, q, req) => upload(s, req, q), 'raw'],
     ['POST', /^\/pulls$/, true, (s, b) => pull(s, b)],
     ['POST', /^\/batches$/, true, (s, b) => submit(s, b)],
+    ['GET', /^\/batches$/, true, (s, b, p, q) => listBatches(s, q)],
+    ['GET', /^\/summary$/, true, (s) => summary(s)],
+    ['GET', /^\/deliveries$/, true, (s, b, p, q) => deliveries(s, q)],
     ['GET', /^\/batches\/(BAT-[0-9]{8}-[0-9]{4,10})$/, true, (s, b, p) => detail(s, p[0])],
     ['POST', /^\/batches\/(BAT-[0-9]{8}-[0-9]{4,10})\/decision$/, true, (s, b, p) => decide(s, p[0], b)],
     ['POST', /^\/batches\/(BAT-[0-9]{8}-[0-9]{4,10})\/confirm$/, true, (s, b, p) => confirmUpdates(s, p[0], b)],

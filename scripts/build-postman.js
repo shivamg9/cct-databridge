@@ -347,7 +347,7 @@ pm.test('HTML', () => pm.expect(pm.response.headers.get('Content-Type')).to.incl
 pm.test('Security headers', () => { pm.expect(pm.response.headers.get('X-Content-Type-Options')).to.eql('nosniff'); pm.expect(pm.response.headers.get('X-Frame-Options')).to.eql('DENY'); pm.expect(pm.response.headers.get('Referrer-Policy')).to.eql('no-referrer'); });
 pm.test('Title', () => pm.expect(pm.response.text()).to.include('CCT DataBridge'));`,
       }),
-      ...['app.js', 'engine.js', 'schema.js', 'ui-terms.js'].map((f) => req(`Asset ${f}`, {
+      ...['app.js', 'server-ui.js', 'engine.js', 'schema.js', 'ui-terms.js'].map((f) => req(`Asset ${f}`, {
         p: '/' + f, noauth: true,
         test: `
 pm.test('Status 200', () => pm.response.to.have.status(200));

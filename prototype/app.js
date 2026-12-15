@@ -110,16 +110,14 @@
     wiz: newWizard(), mapSource: 'SRC-NSR-NASSCO', mapDraft: null, mapTab: 'mapping', mapTest: null, mapVal: null, mapNote: '',
     schemaQ: { q: '', object: '', mandatory: '', sens: '', fill: '' },
     reconScope: '', reconOpen: null, lineQ: '', auditQ: '', sourceForm: null, modal: null, toast: null, animating: new Set(), auto: false, payloadView: null,
-    // Sent to NSIPA Registry. Keys live in this object only (page memory), never in storage.
-    nsr: { key: '', submitKey: '', operator: '', cfg: null, households: null, deliveries: null, selected: [], preview: null, result: null, confirm: false, busy: false, error: null, notes: {}, auto: true },
-    // Data Imports transfers not yet on the server, the latest save, and the latest automatic send. Page memory: a reload loses them.
-    unsaved: [], save: null, autoSend: null,
     // The page each list is on ({ key: { page, sig } }), and the cells opened to show every value.
     pages: {}, expanded: new Set(),
     // The signed-in mock user, and the sign-in form. The password is read from the field, never kept here.
     user: null, login: { email: '', error: '' },
     // Import batch on screen, and the approver's reason for returning it (page memory).
     batchId: null, batchReason: '', batchIssuesOnly: false,
+    // With a database (server-ui.js): the batch from the server and what its forms hold.
+    sb: null, batchRoute: 'BAD_VALUES', batchNote: '', decisions: {}, notes: {}, unmask: { id: null, reason: '', on: false }, allRows: false, sysDraft: {},
   };
   function newWizard() { return { step: 1, sourceId: '', mode: '', file: null, upload: null, headerCheck: null, sim: {}, dry: null, ack: false, testResult: null, runId: null, showIssues: false }; }
 
@@ -165,7 +163,7 @@
 
   // Settings pages are for administrators; anyone else asking for one lands on Home. Data Imports is for
   // roles that can start transfers (not the Approver).
-  const allowedPage = (page) => ((T.SETTINGS_PAGES.includes(page) && !techAllowed()) || (page === 'ingest' && !E.can('run.start')) ? 'home' : page);
+  const allowedPage = (page) => ((T.SETTINGS_PAGES.includes(page) && !techAllowed()) || (page === 'ingest' && !E.can('run.start')) ? 'home' : page === 'run' && SRV.on ? 'runs' : page);
   function go(page, extra) {
     UI.page = allowedPage(page);
     Object.assign(UI, extra || {});
@@ -306,14 +304,14 @@
     return { records: recs.size, transfers: transfers.size, total: recs.size + transfers.size, groups: gs };
   }
   function navCounts() {
-    return { attention: attentionTotals().total };
+    return { attention: SRV.on ? SC.attention() : attentionTotals().total };
   }
   // Screen register: screen number and the role each screen is for. The numbers are not shown in the console.
   const PAGE_META = {
     home: ['001', 'Operator'], runs: ['002', 'Operator'], run: ['003', 'Operator'], errors: ['004', 'Platform Admin'],
     recon: ['005', 'Platform Admin'], sources: ['006', 'Platform Admin'], destinations: ['007', 'Platform Admin'], mapping: ['008', 'Platform Admin'],
     ingest: ['009', 'Operator'], quality: ['010', 'Platform Admin'], lineage: ['011', 'Platform Admin'], audit: ['012', 'Platform Admin'],
-    security: ['013', 'Platform Admin'], architecture: ['014', 'Platform Admin'], settings: ['015', 'Platform Admin'], batch: ['016', 'Operator, Approver'],
+    security: ['013', 'Platform Admin'], architecture: ['014', 'Platform Admin'], settings: ['015', 'Platform Admin'], system: ['017', 'Platform Admin'], batch: ['016', 'Operator, Approver'],
   };
   // Which of the four sections a page belongs to.
   const section = (p) => (p === 'run' || p === 'batch' ? 'runs' : T.SETTINGS_PAGES.includes(p) ? 'settings' : p);
@@ -328,6 +326,7 @@
       <header class="appbar"><div class="appbar-in">
         <button class="brand" data-act="nav" data-arg="home" aria-label="DataBridge home"><img class="brand-logo" src="${LOGO}" alt=""><span class="brand-word">DataBridge</span></button>
         <div class="appbar-end">
+          ${SRV.on ? '' : html`<span class="mock-tag" title="No database is connected. This page simulates the transfers in your browser; nothing is stored or sent.">Demo only</span>`}
           <div class="clock"><time>${fmtTime(S.now, false)}</time></div>
           <div class="who"><span class="who-name" title="${UI.user.email}">${UI.user.name}</span><span class="avatar" aria-hidden="true">${raw(PROFILE_ICON)}</span>
             <button class="btn sm" data-act="logout">Log out</button></div>
@@ -525,7 +524,7 @@
     let body;
     if (UI.tview === 'attention') body = html`${returned.length ? html`<section class="panel"><header><h3>Returned for correction</h3></header><div class="body">${historyList(asItems(returned, 'decidedAt'), 'returned')}</div></section>` : ''}${attentionView(returned.length)}`;
     else if (UI.tview === 'approval') body = html`<section class="panel"><div class="body">${historyList(asItems(waiting, 'submittedAt'), 'approval')}</div></section>`;
-    else if (UI.tview === 'nsr') body = nsrView();
+    else if (UI.tview === 'nsr') body = html`<section class="panel"><div class="body">${empty('Demo only: nothing is sent to the NSIPA Registry from here. With a database connected, every message and its answer is listed here.')}</div></section>`;
     else body = html`<div class="filters"><label class="field">Status<select data-change="bind" data-key="tstatus"><option value="">All</option>${T.BATCH_STATUSES.concat(T.SIMPLE_STATUSES).map((l) => html`<option value="${l}" ${raw(UI.tstatus === l ? 'selected' : '')}>${l}</option>`)}</select></label></div>
       <section class="panel"><div class="body">${historyList(list, 'runs', UI.tstatus)}</div></section>`;
     return html`${head('Transfer history', null, E.can('run.start') || !E.can('batch.approve') ? html`<button class="btn primary" data-act="nav" data-arg="ingest" ${dis('run.start')}>Data Imports</button>` : '', null, { icon: ICON_HISTORY, sub: 'Follow submissions from upload through NSIPA Registry ingestion.' })}
@@ -547,7 +546,7 @@
           <div class="btns"><button class="btn primary" data-act="batch-approve" data-arg="${b.id}">Approve batch</button><button class="btn" data-act="batch-return" data-arg="${b.id}" ${raw(UI.batchReason.trim() ? '' : 'disabled title="Enter the reason first."')}>Return for correction</button></div></div></section>`;
     } else if (b.status === 'PENDING_APPROVAL') next = html`<div class="callout info" role="status"><b>Sent for approval.</b><div>Nothing is transferred until an approver approves this batch.</div></div>`;
     else if (b.status === 'APPROVED') next = html`<div class="callout ok" role="status"><b>Approved by ${b.decidedBy}, ${fmtTime(b.decidedAt, false)}.</b><div>${E.can('run.start') ? 'Ready to transfer.' : 'The operator can now transfer it.'}</div></div>
-      ${E.can('run.start') ? html`${autoSendFields()}<div><button class="btn primary lg" data-act="batch-transfer" data-arg="${b.id}" ${dis('run.start')} ${raw(b.dry ? '' : 'disabled title="Loading the approved rows…"')}>Transfer to NSIPA Registry</button></div>` : ''}`;
+      ${E.can('run.start') ? html`<div><button class="btn primary lg" data-act="batch-transfer" data-arg="${b.id}" ${dis('run.start')} ${raw(b.dry ? '' : 'disabled title="Loading the approved rows…"')}>Transfer to NSIPA Registry</button></div>` : ''}`;
     else if (b.status === 'REJECTED') next = html`<div class="callout warn" role="status"><b>Returned for correction by ${b.decidedBy}, ${fmtTime(b.decidedAt, false)}.</b><div>${b.reason}</div><div class="small">Correct the file and import it again. This batch will not be transferred.</div></div>`;
     else if (run) next = html`${resultBox(simpleResult(run))}<div><button class="btn" data-act="run" data-arg="${run.id}">View Details</button></div>`;
     else if (isSent(b)) next = html`<div class="callout ${b.result && T.simpleStatus(b.result.status).tone === 'good' ? 'ok' : 'info'} result" role="status"><b>${b.result ? b.result.label : 'Transferred'}</b><div>Transferred by ${b.transferredBy || '—'}, ${fmtTime(b.transferredAt, false)}.${b.result ? ` ${num(b.result.written)} of ${num(b.result.received)} records written.` : ''}</div></div>`;
@@ -616,123 +615,14 @@
   }
 
   // ---------------------------------------------------------------------------
-  // Sent to NSIPA Registry: the outbound OpenG2P NSR webhook, through the DataBridge API (/api/v1/nsr/...).
-  // The server decides who may submit (DATABRIDGE_NSR_SUBMIT_KEY); the role check here only shapes the screen.
+  // Sent to NSIPA Registry: the states of a message (server-ui.js shows them)
   // ---------------------------------------------------------------------------
   const NSR_STATUS = {
     READY: ['Ready', 'good'], VALIDATION_FAILED: ['Needs correction', 'warn'],
     PENDING: ['Sending', 'info run'], RETRY_SCHEDULED: ['Will retry', 'info run'], ACCEPTED: ['Received by NSIPA Registry', 'good'],
     CONFIRMATION_PENDING: ['Check NSIPA Registry', 'warn'], REJECTED: ['Rejected by NSIPA Registry', 'crit'], DELIVERY_FAILED: ['Not delivered', 'crit'],
   };
-  const NSR_REASONS = {
-    CONSENT_NOT_GIVEN: 'Consent to share data was not given.', CONSENT_MISSING: 'Consent is not recorded for every member.',
-    NO_HEAD: 'No household head is marked.', MULTIPLE_HEADS: 'More than one household head is marked.', HEAD_CONFLICT: 'Head of household details disagree.',
-    MEMBER_COUNT_MISMATCH: 'The member count does not match the members on file.', MEMBER_COUNT_MISSING: 'The member count is missing.',
-    DUPLICATE_MEMBER: 'The same person appears twice.', HOUSEHOLD_FIELD_CONFLICT: 'Members have different household details, for example the address.',
-    MIXED_SYNTHETIC: 'Test and real records are mixed.', SYNTHETIC_NOT_ALLOWED: 'Test records cannot be sent to the NSIPA Registry here.',
-    TOO_MANY_MEMBERS: 'Too many members for one submission.', HOUSEHOLD_NOT_FOUND: 'Household not found.',
-    NSR_WEBHOOK_DISABLED: 'Sending to the NSIPA Registry is switched off in this environment.', NSR_AUTO_SEND_DISABLED: 'Automatic sending is switched off in this environment. The records are saved: send them from Sent to NSIPA Registry.',
-    ALREADY_ACCEPTED: 'Already sent and received by the NSIPA Registry.', DELIVERY_IN_PROGRESS: 'Already being sent.', ACCEPTED_BEFORE_CHANGED: 'Changed since the NSIPA Registry received it. Send it again manually from Sent to NSIPA Registry.',
-    NSR_SUBMIT_FORBIDDEN: 'This key cannot send to the NSIPA Registry. Enter the NSIPA Registry submit key.',
-    UNAUTHORISED: 'The API key was not accepted.', OPERATOR_REQUIRED: 'Enter your name or operator ID.', DUPLICATE_SUBMISSION: 'Already sent, or being sent.',
-    BATCH_TOO_LARGE: 'Too many households at once. Select fewer.', VALIDATION_FAILED: 'Some households need correction first.',
-    CONFIRMATION_REQUIRED: 'Check the NSIPA Registry first, then confirm.', NOT_RETRYABLE: 'This delivery cannot be retried.', NETWORK: 'The DataBridge API cannot be reached from this page.',
-  };
   const nsrPill = (s) => { const [l, tone] = NSR_STATUS[s] || [label(s), '']; return html`<span class="pill ${tone}">${l}</span>`; };
-  const nsrReason = (code) => NSR_REASONS[code] || 'Something went wrong. Ask an administrator.';
-
-  async function nsrApi(method, path, body, asOperator) {
-    const n = UI.nsr;
-    const headers = { 'X-API-Key': asOperator ? n.submitKey : n.key };
-    if (asOperator) headers['X-Operator-Id'] = n.operator;
-    if (body !== undefined) headers['Content-Type'] = 'application/json';
-    let res;
-    try { res = await fetch('/api/v1/nsr' + path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) }); } catch (e) { throw Object.assign(new Error('network'), { code: 'NETWORK' }); }
-    let data = null;
-    try { data = await res.json(); } catch (e) { throw Object.assign(new Error('network'), { code: 'NETWORK' }); }
-    if (!res.ok) throw Object.assign(new Error(data.error && data.error.message), { code: data.error && data.error.code, details: data.error && data.error.details, status: res.status });
-    return data;
-  }
-  // Runs one API step, then re-renders. Errors become a plain sentence on the screen.
-  function nsrRun(fn) {
-    UI.nsr.busy = true; UI.nsr.error = null;
-    Promise.resolve().then(fn).catch((e) => { UI.nsr.error = e; }).finally(() => { UI.nsr.busy = false; render(); });
-  }
-  async function nsrLoad() {
-    const n = UI.nsr;
-    // Uploads reach the server here at the latest, so leaving the transfer screen early cannot lose them.
-    for (const id of UI.unsaved.filter((x) => !UI.animating.has(x))) await saveRun(E.getRun(id));
-    n.cfg = await nsrApi('GET', '/config');
-    n.households = (await nsrApi('GET', '/households')).items;
-    n.deliveries = (await nsrApi('GET', '/deliveries?page_size=200')).items;
-  }
-  const when = (iso) => (iso ? fmtTime(Date.parse(iso), false) : '—');
-
-  function nsrView() {
-    const n = UI.nsr;
-    const canSend = E.can('nsr.submit');
-    const pending = UI.unsaved.reduce((t, id) => t + savable(E.getRun(id)).length, 0);
-    const queued = pending ? html`<div class="callout warn" role="status"><b>${num(pending)} uploaded records are not on the server yet.</b><div>${n.households ? 'Refresh' : 'Connect'} saves them. Reloading this page loses them.</div></div>` : '';
-    const saveState = html`${queued}${UI.save && !UI.save.busy ? saveNote({ ...UI.save, error: null }) : ''}`;
-    const details = n.error && n.error.details && n.error.details.length ? n.error.details : [];
-    const err = n.error ? html`${saveState}<div class="callout crit" role="alert"><b>${nsrReason(n.error.code)}</b>${details.length ? html`<div class="small">${pagedList('nsr-error', details, (d) => html`<div>${d.household_serial || ''} ${d.errors ? d.errors.map((e) => nsrReason(e.code)).join(' ') : nsrReason(d.code)}</div>`)}</div>` : ''}</div>` : saveState;
-    const connect = html`<section class="panel"><header><h3>Connect</h3>${n.cfg ? html`<span class="sub">${n.cfg.enabled ? 'Sending is on' : 'Sending is off: you can check households, nothing is sent'}</span>` : ''}</header><div class="body stack">
-      <div class="filters">
-        <label class="field">API key<input type="password" id="nsr-key" autocomplete="off" data-live data-bind="nsr.key" value="${n.key}"></label>
-        ${canSend ? html`<label class="field">NSIPA Registry submit key<input type="password" id="nsr-submit-key" autocomplete="off" data-live data-bind="nsr.submitKey" value="${n.submitKey}"></label>
-        <label class="field">Your name or ID<input id="nsr-operator" autocomplete="off" data-live data-bind="nsr.operator" value="${n.operator}" maxlength="64"></label>` : ''}
-        <button class="btn primary" data-act="nsr-connect" ${raw(n.busy || !n.key ? 'disabled' : '')}>${n.households ? 'Refresh' : 'Connect'}</button>
-      </div><div class="small muted">Keys stay in this page only and are cleared when you close it.</div></div></section>`;
-    if (!n.households) return html`${err}${connect}`;
-
-    const ready = n.households.filter((h) => h.status === 'READY');
-    const pick = html`<section class="panel"><header><h3>1. Select households</h3><span class="sub">${num(ready.length)} of ${num(n.households.length)} ready</span>
-        <button class="btn" data-act="nsr-preview" ${raw(n.busy || !n.selected.length ? 'disabled' : '')}>Check Selected (${num(n.selected.length)})</button></header>
-      <div class="body flush">${table({ key: 'nsr-hh', items: n.households, empty: 'No households on the server yet.', cols: [['', 48], ['Household', 190], ['Members', 100, 'num'], ['Area', 220], ['Status', 190], ['Notes', '']],
-        row: (h) => html`<tr><td><input type="checkbox" aria-label="Select ${h.household_serial}" data-act="nsr-toggle" data-arg="${h.household_serial}" ${raw(n.selected.includes(h.household_serial) ? 'checked' : '')} ${raw(h.status === 'READY' ? '' : 'disabled')}></td>
-          <td>${h.household_serial}</td><td class="num">${num(h.members)}</td><td>${[h.lga_name, h.state_name].filter(Boolean).join(', ')}</td><td>${nsrPill(h.status)}</td>
-          <td class="small">${h.errors.length ? h.errors.map(nsrReason).join(' ') : h.latest_delivery ? html`Last sent: ${nsrPill(h.latest_delivery.status)}` : ''}</td></tr>` })}</div></section>`;
-
-    const p = n.preview;
-    const review = p ? html`<section class="panel"><header><h3>2. Review</h3>${nsrPill(p.status)}</header><div class="body stack">
-        ${pagedList('nsr-review', p.households, (h) => html`<div class="review-item"><b>${h.household_serial}</b> ${nsrPill(h.status)} <span class="small muted">${num(h.members)} member(s)</span>
-          ${h.errors.length ? html`<ul class="small">${h.errors.map((e) => html`<li>${nsrReason(e.code)}</li>`)}</ul>` : ''}
-          ${h.warnings.length ? moreDetails(`Notes for the NSIPA Registry team (${h.warnings.length})`, html`<ul class="small">${h.warnings.map((w) => html`<li>${w.field ? html`<b>${w.field}</b>: ` : ''}${T.brand(w.message)}</li>`)}</ul>`) : ''}</div>`)}
-        ${p.request ? moreDetails('Show the request the NSIPA Registry will receive', html`<dl class="kv small"><dt>Method</dt><dd>${p.request.method}</dd><dt>Address</dt><dd>${p.request.url}</dd><dt>Format</dt><dd>${p.request.format}</dd><dt>Values</dt><dd>${p.view === 'full' ? 'Shown in full (test data)' : 'Masked here; the NSIPA Registry receives the stored values'}</dd></dl>
-          <pre class="code">${JSON.stringify(p.request.body, null, 2)}</pre>`) : ''}
-      </div></section>` : '';
-
-    const sendable = p && p.status === 'READY' && n.cfg && n.cfg.enabled;
-    const send = p && canSend ? html`<section class="panel"><header><h3>3. Send</h3></header><div class="body stack">
-        ${!n.cfg.enabled ? html`<div class="callout warn">${nsrReason('NSR_WEBHOOK_DISABLED')}</div>` : ''}
-        <label class="row confirm"><input type="checkbox" id="nsr-confirm" data-bind="nsr.confirm" data-type="check" ${raw(n.confirm ? 'checked' : '')}> I have reviewed ${num(p.households.length)} household(s) and want to send them to the NSIPA Registry.</label>
-        <div class="btns"><button class="btn primary" data-act="nsr-submit" ${dis('nsr.submit')} ${raw(!sendable || !n.confirm || n.busy || !n.submitKey || !n.operator ? 'disabled' : '')}>Sent to NSIPA Registry</button></div>
-      </div></section>` : '';
-
-    const r = n.result;
-    const result = r ? html`<div class="callout ${r.status === 'ACCEPTED' ? 'ok' : ['REJECTED', 'DELIVERY_FAILED'].includes(r.status) ? 'crit' : 'warn'}" role="status">
-        <b>${{ ACCEPTED: 'Sent. The NSIPA Registry received the message.', RETRY_SCHEDULED: 'The NSIPA Registry is busy. DataBridge will try again automatically.', CONFIRMATION_PENDING: 'No clear answer from the NSIPA Registry. Check the NSIPA Registry before sending again.', REJECTED: 'The NSIPA Registry rejected the message.', DELIVERY_FAILED: 'Not delivered.' }[r.status] || 'Sending…'}</b>
-        <div>${r.correlation_id ? html`NSIPA Registry reference: <b>${r.correlation_id}</b>. ` : ''}${r.status === 'ACCEPTED' ? 'The NSIPA Registry adds households in the background; confirm them in the registry.' : T.brand(r.last_reason || '')}</div></div>` : '';
-
-    return html`${err}${connect}${result}${pick}${review}${send}${sendHistory(n.deliveries || [], canSend)}`;
-  }
-
-  // Send History: newest first, 8 a page. Long household and record lists fold to two values and "+N more".
-  function sendHistory(list, canSend) {
-    const n = UI.nsr;
-    const dl = newest(list, (d) => Date.parse(d.created_at));
-    const actions = (d) => html`<td>${['RETRY_SCHEDULED', 'DELIVERY_FAILED'].includes(d.status) && canSend ? html`<button class="btn sm" data-act="nsr-retry" data-arg="${d.id}" ${dis('nsr.submit')}>Retry</button>` : ''}
-      ${d.status === 'CONFIRMATION_PENDING' && canSend ? html`<div class="btns nowrap"><input class="sm" placeholder="What did you check?" aria-label="What did you check in the NSIPA Registry?" data-bind="nsr.notes.${d.id}" value="${n.notes[d.id] || ''}">
-        <button class="btn sm" data-act="nsr-reconcile" data-arg="${d.id}|ACCEPTED" ${dis('nsr.submit')}>Found in NSIPA Registry</button><button class="btn sm" data-act="nsr-reconcile" data-arg="${d.id}|NOT_RECEIVED" ${dis('nsr.submit')}>Not in NSIPA Registry</button></div>` : ''}</td>`;
-    const sends = table({ key: 'nsr-history', items: dl, empty: 'Nothing sent yet.',
-      cols: [['Queued', 130], ['First sent', 130], ['Last try', 130], ['Households', 250], ['Records', 90, 'num'], ['How', 100], ['Source', 200], ['By', 150], ['Status', 200], ['NSIPA Registry reference', 240], ['Tries', 70, 'num'], ['', 460]],
-      row: (d) => html`<tr><td>${when(d.created_at)}</td><td>${when(d.first_attempt_at)}</td><td>${when(d.last_attempt_at)}</td>${manyCell(`hist:${d.id}`, d.households.map((h) => h.household_serial), 'small')}<td class="num">${num(d.record_count || 0)}</td><td>${d.origin === 'auto' ? 'Automatic' : 'Manual'}</td><td class="small">${d.source || '—'}</td><td class="small">${d.created_by}</td><td>${nsrPill(d.status)}</td><td class="small">${d.correlation_id || '—'}</td><td class="num">${num(d.attempt_count)}</td>${actions(d)}</tr>` });
-    const perHousehold = dl.flatMap((d) => d.households.map((h) => ({ d, h })));
-    const records = table({ key: 'nsr-history-records', items: perHousehold, cols: [['Queued', 130], ['Household', 200], ['Records', ''], ['Status', 200]],
-      row: ({ d, h }) => html`<tr><td>${when(d.created_at)}</td><td class="small">${h.household_serial}</td>${manyCell(`hist-rec:${d.id}:${h.household_serial}`, h.record_ids || [], 'small')}<td>${nsrPill(d.status)}</td></tr>` });
-    return html`<section class="panel"><header><h3>Send History</h3><span class="sub">${num(dl.length)}${dl.length >= 200 ? ' latest' : ''}</span>${dl.length ? html`<button class="btn sm" data-act="nsr-history-csv">Download History</button>` : ''}</header><div class="body flush">${sends}
-      ${dl.length ? html`<div class="body">${moreDetails('Records in each send', records)}${moreDetails('Advanced details', html`<pre class="code">${JSON.stringify(dl.map((d) => ({ id: d.id, status: d.status, message_id: d.message_id, ack: d.ack, registry_commit: d.registry_commit, last_reason: d.last_reason, next_attempt_at: d.next_attempt_at, reconciliation: d.reconciliation })), null, 2)}</pre>`)}</div>` : ''}</div></section>`;
-  }
 
   // Record IDs with an open issue that needs a person. Shared by the transfer summary and its lists.
   function attentionIds() {
@@ -1098,7 +988,7 @@
     ['missing', 'Missing required fields', 'num'], ['invalid', 'Invalid formats', 'num'],
     ['transient', 'Temporary write failures', 'num'], ['permanent', 'Write rejections', 'num'], ['unknown', 'Unknown write outcomes', 'num'], ['exhaust', 'Writes failing every attempt', 'num'],
   ];
-  const UPLOAD_CHECKS = [[/^File name/, 'File name'], [/^Extension/, 'File type (.csv, .xlsx)'], [/^Size/, 'Size ≤ 5 MB'], [/^File signature/, 'Content matches type'], [/^MIME/, 'MIME type'], [/^Macros/, 'Formulas not executed']];
+  const UPLOAD_CHECKS = [[/^File name/, 'File name'], [/^Extension/, 'File type (.csv, .xlsx)'], [/^Size/, 'Size'], [/^File signature/, 'Content matches type'], [/^MIME/, 'MIME type'], [/^Macros/, 'Formulas not executed']];
   const uploadCheckName = (n) => (UPLOAD_CHECKS.find(([re]) => re.test(n)) || [, n])[1];
   const WIZ_STEPS = ['Select Source', 'Upload or Receive', 'Review and Submit'];
   // The picker lists NASSCO National Social Registry (SRC-LGA-UPLOAD) first, then the rest in their configured
@@ -1106,14 +996,15 @@
   const PICKER_FIRST = 'SRC-LGA-UPLOAD';
   const pickerOrder = (list) => list.filter((x) => x.id === PICKER_FIRST).concat(list.filter((x) => x.id !== PICKER_FIRST));
 
+  const sourcePicker = () => html`<h2 class="q">Select Source</h2>
+      <div class="choice big">${pickerOrder(S.sources.filter((x) => !x.removed)).map((x) => html`<button data-act="wiz-source" data-arg="${x.id}" aria-pressed="${UI.wiz.sourceId === x.id}" ${raw(x.enabled ? '' : 'disabled')}><b>${x.name}</b><span>${modes(x)}</span>${x.enabled ? '' : html`<span class="pill">Disabled</span>`}</button>`)}</div>`;
   function pageIngest() {
     const w = UI.wiz;
     const s = w.sourceId && E.getSource(w.sourceId);
     const done = !!w.runId;
     let body;
     if (done) body = submittedView(E.getRun(w.runId));
-    else if (w.step === 1) body = html`<h2 class="q">Select Source</h2>
-      <div class="choice big">${pickerOrder(S.sources.filter((x) => !x.removed)).map((x) => html`<button data-act="wiz-source" data-arg="${x.id}" aria-pressed="${w.sourceId === x.id}" ${raw(x.enabled ? '' : 'disabled')}><b>${x.name}</b><span>${modes(x)}</span>${x.enabled ? '' : html`<span class="pill">Disabled</span>`}</button>`)}</div>`;
+    else if (w.step === 1) body = sourcePicker();
     else if (w.step === 2) body = html`<h2 class="q">${s.name}</h2>
       ${s.modes.length > 1 ? html`<div class="choice big">
         <button data-act="wiz-mode" data-arg="IMPORT" aria-pressed="${w.mode === 'IMPORT'}"><b>Upload File</b><span>CSV or Excel</span></button>
@@ -1160,79 +1051,7 @@
     const open = attentionIds();
     const r = simpleResult(run, open);
     const attn = r.tone === 'crit' || run.records.some((x) => recordState(x, open)[0] === 'Needs Attention');
-    return html`${resultBox(r)}${savePanel(run)}<div class="btns"><button class="btn" data-act="run" data-arg="${run.id}">${attn ? 'View Issues' : 'View Details'}</button><button class="btn primary lg" data-act="wiz-done">Done</button></div>`;
-  }
-  // Keys stay in page memory, so an operator enters them once per page. Without all three, records wait on Sent to NSIPA Registry.
-  function autoSendFields() {
-    if (!E.can('nsr.submit')) return '';
-    const n = UI.nsr;
-    return html`<section class="panel"><header><h3>Sent to NSIPA Registry</h3></header><div class="body stack">
-      <label class="row confirm"><input type="checkbox" id="wiz-auto" data-bind="nsr.auto" data-type="check" ${raw(n.auto ? 'checked' : '')}> Sent to the NSIPA Registry automatically after submitting</label>
-      ${n.auto ? html`<div class="filters">
-        <label class="field">API key<input type="password" id="wiz-send-key" autocomplete="off" data-live data-bind="nsr.key" value="${n.key}"></label>
-        <label class="field">NSIPA Registry submit key<input type="password" id="wiz-send-submit-key" autocomplete="off" data-live data-bind="nsr.submitKey" value="${n.submitKey}"></label>
-        <label class="field">Your name or ID<input id="wiz-send-operator" autocomplete="off" data-live data-bind="nsr.operator" value="${n.operator}" maxlength="64"></label>
-      </div><div class="small muted">Valid households go to the NSIPA Registry with no further check. Keys stay in this page only.${autoReady() ? '' : ' Without all three, records wait for you on Sent to NSIPA Registry.'}</div>` : ''}
-    </div></section>`;
-  }
-  const autoReady = () => { const n = UI.nsr; return n.auto && n.key && n.submitKey && n.operator && E.can('nsr.submit'); };
-  // Saves the transfer, then hands its households to the server, which sends them in the background.
-  async function autoSend(run) {
-    if (!autoReady() || !savable(run).length) return;
-    await saveRun(run);
-    if (!UI.save.done) return;
-    const a = UI.autoSend = { runId: run.id, busy: true, error: null, queued_households: 0, deliveries: [], skipped: [] };
-    render();
-    const serials = [...new Set(savable(run).map((r) => r.canonical.nsr_household_serial).filter(Boolean))];
-    try { Object.assign(a, await nsrApi('POST', '/submit/auto', { household_serials: serials, confirm: true, source: run.sourceName }, true)); } catch (e) { a.error = e.code; }
-    a.busy = false;
-    render();
-  }
-  function autoNote(a) {
-    if (a.busy) return html`<div class="callout info" role="status"><b>Queuing for the NSIPA Registry…</b></div>`;
-    return html`${a.error ? html`<div class="callout crit" role="alert"><b>${nsrReason(a.error)}</b></div>` : ''}
-      ${a.queued_households ? html`<div class="callout ok" role="status"><b>${num(a.queued_households)} households queued for the NSIPA Registry in ${num(a.deliveries.length)} ${a.deliveries.length === 1 ? 'send' : 'sends'}.</b><div>They go in the background, so you can close this page. Follow them in Send History.</div></div>` : ''}
-      ${a.skipped.length ? html`<div class="callout warn" role="status"><b>${num(a.skipped.length)} households not sent.</b><ul class="small">${pagedList(`auto-skipped:${a.runId}`, a.skipped, (s) => html`<li>${s.household_serial}: ${s.codes.map(nsrReason).join(' ')}</li>`)}</ul></div>` : ''}`;
-  }
-  // Transfers run in this browser only. Sent to NSIPA Registry reads the server, so processed records are saved there explicitly.
-  const savable = (run) => run.records.filter((r) => r.primary.masterId);
-  function savePanel(run) {
-    const count = savable(run).length;
-    if (!count || !E.can('run.start')) return '';
-    const s = UI.save && UI.save.runId === run.id ? UI.save : null;
-    const saved = s && !s.busy && s.done > 0;
-    return html`<section class="panel"><header><h3>Save for Sent to NSIPA Registry</h3></header><div class="body stack">
-      <p style="margin:0">${num(count)} records are ready. Save them here, or connect on Sent to NSIPA Registry.</p>
-      <label class="field">API key<input type="password" id="wiz-api-key" autocomplete="off" data-live data-bind="nsr.key" value="${UI.nsr.key}"></label>
-      ${s ? saveNote(s) : ''}
-      ${UI.autoSend && UI.autoSend.runId === run.id ? autoNote(UI.autoSend) : ''}
-      <div class="btns"><button class="btn primary" data-act="wiz-save" ${raw(!UI.nsr.key || (s && s.busy) ? 'disabled' : '')}>${s && s.busy ? `Saving ${num(s.done)} of ${num(s.total)}` : 'Save to Server'}</button>
-      ${saved && E.can('nsr.preview') ? html`<button class="btn" data-act="wiz-open-nsr">Open Sent to NSIPA Registry</button>` : ''}</div></div></section>`;
-  }
-  function saveNote(s) {
-    return html`${s.error ? html`<div class="callout crit" role="alert"><b>${nsrReason(s.error)}</b></div>` : ''}
-      ${s.failed.length ? html`<div class="callout crit" role="alert"><b>${num(s.failed.length)} records were not saved.</b><ul class="small">${pagedList(`save-failed:${s.runId}`, s.failed, (f) => html`<li>${T.brand(f)}</li>`)}</ul></div>` : ''}
-      ${!s.busy && s.done > 0 ? html`<div class="callout ok" role="status"><b>${num(s.done)} of ${num(s.total)} records saved.</b></div>` : ''}`;
-  }
-  // One request per record, the API's limit. Saving again is safe: an unchanged record stays as it is.
-  async function saveRun(run) {
-    const records = savable(run).map((r) => DB.backendRecord(SCHEMA, r));
-    const s = UI.save = { runId: run.id, busy: true, done: 0, total: records.length, failed: [], error: null };
-    render();
-    for (const rec of records) {
-      let res, data;
-      try {
-        res = await fetch('/api/v1/records', { method: 'POST', headers: { 'X-API-Key': UI.nsr.key, 'Content-Type': 'application/json' }, body: JSON.stringify(rec) });
-        data = await res.json();
-      } catch (e) { s.error = 'NETWORK'; break; }
-      if (res.status === 401) { s.error = 'UNAUTHORISED'; break; }
-      if (res.ok) s.done++;
-      else s.failed.push(`${rec.given_name || rec.internal_record_id}: ${((data.error && data.error.details) || []).map((d) => d.message).join('; ') || (data.error && data.error.message) || 'not saved'}`);
-      render();
-    }
-    s.busy = false;
-    if (!s.error && !s.failed.length) UI.unsaved = UI.unsaved.filter((id) => id !== run.id);
-    render();
+    return html`${resultBox(r)}<div class="btns"><button class="btn" data-act="run" data-arg="${run.id}">${attn ? 'View Issues' : 'View Details'}</button><button class="btn primary lg" data-act="wiz-done">Done</button></div>`;
   }
   function simPanel() {
     const w = UI.wiz;
@@ -1259,7 +1078,7 @@
   // ---------------------------------------------------------------------------
   // Settings: administrator pages grouped in one place
   // ---------------------------------------------------------------------------
-  const SETTINGS_HINT = { sources: 'Registries and uploads', mapping: 'Source to registry fields', destinations: 'Master registries', audit: 'Who did what', security: 'Roles and permissions', recon: 'Account for every record', errors: 'All exceptions', quality: 'Validation trends', lineage: 'Trace a record', architecture: 'Technical reference' };
+  const SETTINGS_HINT = { system: 'Limits, retention and checks', sources: 'Registries and uploads', mapping: 'Source to registry fields', destinations: 'Master registries', audit: 'Who did what', security: 'Roles and permissions', recon: 'Account for every record', errors: 'All exceptions', quality: 'Validation trends', lineage: 'Trace a record', architecture: 'Technical reference' };
   function pageSettings() {
     return html`${head('Settings')}
       ${T.SETTINGS_GROUPS.map(([g, items]) => html`<section class="stack" style="gap:10px"><h2 class="q">${g}</h2><div class="choice">${items.map(([k, l]) => html`<button data-act="nav" data-arg="${k}"><b>${l}</b><span>${SETTINGS_HINT[k]}</span></button>`)}</div></section>`)}`;
@@ -1447,14 +1266,14 @@
         <section class="panel c6"><header><h3>Secrets</h3><span class="mock-tag">simulated vault</span></header><div class="body stack"><p class="small muted" style="margin:0">Vault references only; values never shown.</p>${table({ key: 'secrets', items: refs, cols: [['Name', ''], ['Reference', 280], ['Value', 90]], row: ([n, r]) => html`<tr><td>${n}</td><td class="mono small">${r}</td><td class="small muted">Hidden</td></tr>` })}
           ${techDetails(html`<p class="note" style="margin:0">Production: HashiCorp Vault (or cloud secrets manager) issuing short-lived credentials; KMS/HSM-held keys, rotation every 90 days; AES-256 at rest for database, object store zones (raw, staging, canonical, reject) and backups; TLS 1.3 at the edge and mTLS inside the cluster. The prototype does not encrypt anything and does not claim to.</p>`)}</div></section>
         <section class="panel c6"><header><h3>Data protection</h3></header><div class="body"><ul class="checks small">
-          ${['Synthetic records only (NIN prefix 99)', 'Sensitive fields masked by build-sheet sensitivity', 'Health and religion hidden in lists', 'Coordinates coarsened without payload permission', 'Messages name fields, not values; reports redacted', 'Payload view needs permission and an audited reason', 'Uploads stay in the browser; previews masked', 'Exports neutralise = + - @ (formula injection)'].map((x) => html`<li><span class="ok-i">✓</span><span>${x}</span></li>`)}</ul></div></section>
+          ${['Synthetic records only (NIN prefix 99)', 'Sensitive fields masked by build-sheet sensitivity', 'Health and religion hidden in lists', 'Coordinates coarsened without payload permission', 'Messages name fields, not values; reports redacted', 'Payload view needs permission and an audited reason', SRV.on ? 'Uploads are kept encrypted on the server; previews masked' : 'Uploads stay in the browser; previews masked', 'Exports neutralise = + - @ (formula injection)'].map((x) => html`<li><span class="ok-i">✓</span><span>${x}</span></li>`)}</ul></div></section>
       </div>
       ${moreDetails('OWASP controls', html`<section class="panel"><header><h3>OWASP Top 10:2025</h3><span class="sub">Full matrix with remaining risk: docs/security/owasp-controls.md</span></header>${table({ key: 'owasp', items: OWASP, cols: [['ID', 70], ['Category', 250], ['Middleware threat', 300], ['Mitigation', 340], ['Enforcement point', 220], ['Verification', 260]],
         row: (o) => html`<tr><td class="mono">${o[0]}</td><td><b>${o[1]}</b></td><td class="small">${o[2]}</td><td class="small">${o[3]}</td><td class="small">${o[4]}</td><td class="small">${o[5]}</td></tr>` })}</section>
       <section class="panel"><header><h3>OWASP API risks</h3></header>${table({ key: 'owasp-api', cols: [['Risk', 320], ['Control', '']], row: ([a, b]) => html`<tr><td><b>${a}</b></td><td class="small">${b}</td></tr>`, items: [
         ['API1 Broken Object Level Authorization', 'Run and record IDs are checked against the caller’s programme scope, not only the role.'],
         ['API2 Broken Authentication', 'Per-source OAuth client credentials from vault; console tokens 5 min; no API keys in URLs.'],
-        ['API4 Unrestricted Resource Consumption', 'Upload 5 MB cap (prototype), page-size limits, per-source rate budget, chunked processing.'],
+        ['API4 Unrestricted Resource Consumption', 'Upload size and row limits, page-size limits, per-source rate budget, chunked processing.'],
         ['API7 Server Side Request Forgery', 'Configurable base URLs pass an https-only, allow-listed, no-IP-literal, no-internal-host check (try it in Add source).'],
         ['API9 Improper Inventory Management', 'Every source and destination is registered with environment, owner and version; removed sources stay in inventory.'],
         ['API10 Unsafe Consumption of APIs', 'Upstream responses are schema-checked (fingerprint), size-bounded and never trusted for redirects.'],
@@ -1609,19 +1428,10 @@
   }
   const checkSummary = (r) => `Reconciled: ${num(r.confirmed)} confirmed · ${num(r.requeued)} resent.`;
 
-  // Approve or return: the server decides (maker-checker, state) and records it; then the batch is reloaded.
   function decideNow(id, decision, msg) {
-    if (!SRV.on) { E.decideBatch(id, decision, decision === 'RETURN' ? UI.batchReason : undefined); UI.batchReason = ''; toast(msg); return; }
-    srv('POST', `/batches/${id}/decision`, { decision, reason: decision === 'RETURN' ? UI.batchReason : '' }, decision === 'APPROVE' ? 'Approving…' : 'Returning…')
-      .then(() => loadBatch(id)).then(() => { UI.batchReason = ''; toast(msg); render(); }).catch(notSaved);
-  }
-  // The outcome of a transfer, saved on its batch so it shows after a refresh.
-  function saveResult(b, run) {
-    if (!SRV.on) return;
-    const rc = E.reconcileSummary([run]);
-    const st = E.runStatus(run);
-    const result = { status: st, label: T.simpleStatus(st).label, received: rc.received, written: rc.primaryWritten, exceptions: rc.rejectedBeforeDelivery + rc.heldForReview + rc.primaryFailed, pending: rc.awaitingRetry + rc.inFlight + rc.unknown };
-    srv('POST', `/batches/${b.id}/result`, { transfer_ref: run.id, result }, null).then((m) => { fromServer(m, b); render(); }).catch(() => {});
+    E.decideBatch(id, decision, decision === 'RETURN' ? UI.batchReason : undefined);
+    UI.batchReason = '';
+    toast(msg);
   }
 
   const ACTIONS = {
@@ -1629,27 +1439,6 @@
     tview: (v) => { UI.tview = v; UI.errOpen = null; },
     page: (arg) => { const i = arg.lastIndexOf('|'); const k = arg.slice(0, i); if (UI.pages[k]) UI.pages[k].page = Number(arg.slice(i + 1)); },
     'cell-toggle': (id) => { if (UI.expanded.has(id)) UI.expanded.delete(id); else UI.expanded.add(id); },
-    'nsr-connect': () => nsrRun(nsrLoad),
-    'nsr-history-csv': () => {
-      const rows = (UI.nsr.deliveries || []).flatMap((d) => d.households.flatMap((h) => (h.record_ids || []).map((id) => [d.created_at, d.first_attempt_at || '', d.last_attempt_at || '', h.household_serial, id, d.origin, d.source || '', d.created_by, d.status, d.correlation_id || '', d.attempt_count, d.message_id])));
-      offerFile('nsipa_registry_send_history.csv', DB.toCsv([['queued_at', 'first_sent_at', 'last_try_at', 'household_serial', 'record_id', 'how', 'source', 'by', 'status', 'nsipa_registry_reference', 'tries', 'message_id']].concat(rows)), `${rows.length} records`);
-    },
-    'nsr-toggle': (serial) => { const s = UI.nsr.selected; UI.nsr.selected = s.includes(serial) ? s.filter((x) => x !== serial) : s.concat(serial); UI.nsr.preview = null; UI.nsr.confirm = false; },
-    'nsr-preview': () => nsrRun(async () => { UI.nsr.result = null; UI.nsr.confirm = false; UI.nsr.preview = await nsrApi('POST', '/preview', { household_serials: UI.nsr.selected }); }),
-    'nsr-submit': () => nsrRun(async () => {
-      const serials = UI.nsr.selected;
-      UI.nsr.result = serials.length === 1
-        ? await nsrApi('POST', '/submit', { household_serial: serials[0], confirm: true }, true)
-        : await nsrApi('POST', '/submit/batch', { household_serials: serials, confirm: true }, true);
-      Object.assign(UI.nsr, { selected: [], preview: null, confirm: false });
-      await nsrLoad();
-    }),
-    'nsr-retry': (id) => nsrRun(async () => { UI.nsr.result = await nsrApi('POST', `/deliveries/${id}/retry`, {}, true); await nsrLoad(); }),
-    'nsr-reconcile': (arg) => nsrRun(async () => {
-      const [id, outcome] = arg.split('|');
-      UI.nsr.result = await nsrApi('POST', `/deliveries/${id}/reconcile`, { outcome, note: UI.nsr.notes[id] || '' }, true);
-      await nsrLoad();
-    }),
     goto: (t) => {
       const m = { 'errors-dead': ['errors', { tab: 'dead' }], 'errors-retry': ['errors', { tab: 'info', code: 'MASTER_WRITE_FAILED' }], 'errors-review': ['errors', { tab: 'action', code: 'MATCH_REQUIRES_REVIEW' }], 'errors-validation': ['errors', { tab: 'action' }] }[t];
       if (m) go(m[0], { errQ: { ...UI.errQ, code: '', sourceId: '', ...m[1] } }); else go(t);
@@ -1738,8 +1527,6 @@
     'wiz-reset': () => { UI.wiz = newWizard(); },
     'wiz-receive': () => validateNow(),
     'wiz-done': () => { UI.wiz = newWizard(); go('home'); },
-    'wiz-save': () => { saveRun(E.getRun(UI.wiz.runId)); },
-    'wiz-open-nsr': () => { UI.wiz = newWizard(); go('runs', { tview: 'nsr' }); nsrRun(nsrLoad); },
     'wiz-sample': (k) => { const f = E.sampleFile(k, UI.wiz.sourceId); const u = E.validateUpload(f); UI.wiz.upload = u; UI.wiz.dry = null; if (u.ok) { setFile({ ...f, checksum: DB.sha256(f.text) }); validateNow(); } else { UI.wiz.file = { ...f, rejected: true }; UI.wiz.headerCheck = null; } },
     'wiz-issues': () => { UI.wiz.showIssues = !UI.wiz.showIssues; },
     'wiz-report': () => {
@@ -1753,37 +1540,21 @@
       const w = UI.wiz;
       const opts = { mode: w.mode, sim: { ...w.sim }, file: w.file ? { ...engineFile(w.file), headers: w.file.headers } : null, dry: w.dry };
       const done = (b) => { UI.wiz = newWizard(); go('batch', { batchId: b.id, batchReason: '', batchIssuesOnly: false }); toast('Sent for approval. Nothing is transferred until it is approved.'); };
-      if (!SRV.on) { done(E.submitBatch(w.sourceId, opts)); return; }
-      // Staged on the server: every row as read and as mapped, with its check result.
-      const f = w.file;
-      srv('POST', '/batches', {
-        source_id: w.sourceId, mode: w.mode, mapping_version: w.dry.mappingVersion, validation_ref: w.dry.dryRunId, sim: w.sim,
-        file_meta: f ? { name: f.name, safeName: f.safeName || f.name, size: f.size, mime: f.mime, headBytes: f.headBytes, checksum: f.checksum, headers: f.headers } : null,
-        rows: w.dry.records.map((r) => ({ source_ref: r.sourceRecordId, status: E.classify(r), raw: r.raw, mapped: r.canonical, issues: r.validation.issues.concat(r.transform.issues || []).map((i) => ({ code: i.code, field: i.field, severity: i.severity, message: i.message })) })),
-      }, 'Sending for approval…').then((m) => { const b = fromServer(m, E.submitBatch(w.sourceId, { ...opts, id: m.id })); b.history = null; done(b); render(); }).catch(notSaved);
+      done(E.submitBatch(w.sourceId, opts));
     },
     'approval-all': () => go('runs', { tview: 'approval' }),
-    batch: (id) => { go('batch', { batchId: id, batchReason: '', batchIssuesOnly: false }); if (SRV.on) loadBatch(id).then(render).catch(notSaved); },
+    batch: (id) => { go('batch', { batchId: id, batchReason: '', batchIssuesOnly: false }); },
     'batch-approve': (id) => decideNow(id, 'APPROVE', 'Batch approved. The operator can now transfer it.'),
     'batch-return': (id) => decideNow(id, 'RETURN', 'Batch returned to the operator.'),
     'batch-report': (id) => { const r = batchReport(E.getBatch(id)); offerFile(r.name, r.text, 'Audit trail of this batch. Formula cells neutralised.'); },
     // An approved batch runs as a normal transfer, shown on Data Imports with its progress and result.
     'batch-transfer': (id) => {
       const b = E.getBatch(id);
-      const start = () => {
-        const res = E.transferBatch(id);
-        if (res.blocked) { toast(`Blocked: ${srcName(b.sourceId)} is disabled.`, true); return; }
-        UI.wiz = { ...newWizard(), step: 3, sourceId: b.sourceId, mode: b.mode, runId: res.id };
-        UI.unsaved.push(res.id);
-        go('ingest');
-        animate(res, (run) => { saveResult(b, run); autoSend(run); });
-      };
-      if (!SRV.on) { start(); return; }
-      // The approved rows must be here before the server marks the batch as transferred. The server then
-      // checks it is still approved and the mapping unchanged, and records who started it.
-      (b.dry ? Promise.resolve(b) : loadBatch(id))
-        .then(() => srv('POST', `/batches/${id}/transfer`, {}, 'Starting the transfer…'))
-        .then((m) => { fromServer({ ...m, status: 'APPROVED' }, b); start(); render(); }).catch(notSaved);
+      const res = E.transferBatch(id);
+      if (res.blocked) { toast(`Blocked: ${srcName(b.sourceId)} is disabled.`, true); return; }
+      UI.wiz = { ...newWizard(), step: 3, sourceId: b.sourceId, mode: b.mode, runId: res.id };
+      go('ingest');
+      animate(res);
     },
     scenario: (id) => startScenario(id),
     login: () => { signIn(); },
@@ -1820,6 +1591,7 @@
   });
   document.addEventListener('change', (e) => {
     const el = e.target;
+    if (el.id === 'wiz-file' && el.files[0] && SRV.on) { SC.upload(el.files[0]); return; }
     if (el.id === 'wiz-file' && el.files[0]) { readUpload(el.files[0]).then(render).catch((err) => { toast(plainError(err), true); render(); }); return; }
     if (el.dataset.bind) { setPath(UI, el.dataset.bind, coerce(el)); if (el.dataset.rerender !== undefined || el.type === 'checkbox' || el.tagName === 'SELECT') render(); return; }
     const k = el.dataset.change;
@@ -1845,15 +1617,17 @@
       f.focus();
       return;
     }
-    const fn = ACTIONS[el.dataset.act];
+    const fn = (SRV.on && SC.actions[el.dataset.act]) || ACTIONS[el.dataset.act];
     if (!fn) return;
+    if (SRV.on && ['nav', 'tview', 'approval-all', 'attention-all'].includes(el.dataset.act)) SC.refresh();
+    if (SRV.on && el.dataset.act === 'nav' && el.dataset.arg === 'audit') loadAudit();
     if (el.dataset.act !== 'scrim') e.preventDefault();
     try { fn(el.dataset.arg, el, e); } catch (err) { toast(plainError(err), true); }
     render();
   });
   document.addEventListener('dragover', (e) => { const d = e.target.closest && e.target.closest('#drop'); if (d) { e.preventDefault(); d.classList.add('over'); } });
   document.addEventListener('dragleave', (e) => { const d = e.target.closest && e.target.closest('#drop'); if (d) d.classList.remove('over'); });
-  document.addEventListener('drop', (e) => { const d = e.target.closest && e.target.closest('#drop'); if (!d) return; e.preventDefault(); const f = e.dataTransfer.files[0]; if (f) readUpload(f).then(render).catch((err) => { toast(plainError(err), true); render(); }); });
+  document.addEventListener('drop', (e) => { const d = e.target.closest && e.target.closest('#drop'); if (!d) return; e.preventDefault(); const f = e.dataTransfer.files[0]; if (f && SRV.on) SC.upload(f); else if (f) readUpload(f).then(render).catch((err) => { toast(plainError(err), true); render(); }); });
   // Remember open/closed expandable sections across re-renders. 'toggle' does not bubble, so capture it.
   document.addEventListener('toggle', (e) => { const k = e.target.dataset && e.target.dataset.key; if (k) UI.openDetails.set(k, e.target.open); }, true);
   document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && UI.modal) { UI.modal = null; UI.payloadView = null; render(); } });
@@ -1872,7 +1646,10 @@
   // ---------------------------------------------------------------------------
   // Render
   // ---------------------------------------------------------------------------
-  const PAGE_FN = { home: pageHome, settings: pageSettings, runs: pageRuns, run: pageRun, batch: pageBatch, errors: pageErrors, recon: pageRecon, sources: pageSources, destinations: pageDestinations, ingest: pageIngest, mapping: pageMapping, quality: pageQuality, lineage: pageLineage, audit: pageAudit, security: pageSecurity, architecture: pageArchitecture };
+  // Pages that still show the demo engine's history when a database is connected.
+  const EXAMPLE_PAGES = ['recon', 'errors', 'quality', 'lineage'];
+  const pageSystem = () => html`${head('Pipeline Settings')}<div class="panel">${empty('These settings are stored in the database. None is connected.')}</div>`;
+  const PAGE_FN = { system: pageSystem, home: pageHome, settings: pageSettings, runs: pageRuns, run: pageRun, batch: pageBatch, errors: pageErrors, recon: pageRecon, sources: pageSources, destinations: pageDestinations, ingest: pageIngest, mapping: pageMapping, quality: pageQuality, lineage: pageLineage, audit: pageAudit, security: pageSecurity, architecture: pageArchitecture };
   // ---------------------------------------------------------------------------
   // Sign in
   // ---------------------------------------------------------------------------
@@ -1900,6 +1677,7 @@
   // (the file opened directly, or tests) the console runs in this browser only, as before.
   // ---------------------------------------------------------------------------
   const TOKEN_KEY = 'databridge.token';
+  // SRV.on: signed in with a database. Home, Data Imports, batches and Transfers then come from server-ui.js.
   const SRV = { on: false, token: null, available: typeof fetch === 'function' ? undefined : false };
   const probe = SRV.available === false ? Promise.resolve(false)
     : fetch('/api/v1/health').then((r) => r.json()).then((h) => h && h.database === 'postgresql').catch(() => false).then((ok) => { SRV.available = ok; return ok; });
@@ -1928,14 +1706,6 @@
       return data;
     } finally { if (label !== null) busy(false); }
   }
-  const SEED_AUDIT = S.audit.length; // entries from the demo history; server entries replace what follows
-  const fromServer = (m, prev) => Object.assign(prev || {}, {
-    id: m.id, sourceId: m.source_id, sourceName: m.source_name, mode: m.mode, file: m.file_meta || (prev && prev.file) || null, sim: m.sim || {},
-    dryRunRef: m.validation_ref, mappingVersion: m.mapping_version, counts: m.counts, status: m.status,
-    submittedBy: m.submitted_by, submittedAt: Date.parse(m.submitted_at), decidedBy: m.decided_by, decidedAt: m.decided_at ? Date.parse(m.decided_at) : null, reason: m.decision_reason || '',
-    runId: m.transfer_ref || (prev && prev.runId) || null, transferredBy: m.transferred_by, transferredAt: m.transferred_at ? Date.parse(m.transferred_at) : null, result: m.transfer_result || null,
-    dry: (prev && prev.dry) || null, history: (prev && prev.history) || null,
-  });
   function applyConfig(c) {
     S.sources.splice(0, S.sources.length, ...c.sources);
     for (const [id, m] of Object.entries(c.mappings)) S.mappings[id] = { sourceId: id, version: m.version, transformVersion: m.transformVersion, publishedAt: m.publishedAt, publishedBy: m.publishedBy, rows: m.rows, history: m.history };
@@ -1943,28 +1713,15 @@
   }
   function applyBootstrap(boot) {
     applyConfig(boot);
-    S.approvals = boot.batches.map((m) => fromServer(m, S.approvals.find((b) => b.id === m.id)));
-    S.audit.length = SEED_AUDIT;
-    S.audit.push(...boot.audit);
-  }
-  // A staged row from the server, shaped like an engine record so the batch page can show it.
-  const rowRecord = (b) => (x) => ({
-    id: `${b.id}-R${x.row_no}`, sourceRecordId: x.source_ref, raw: x.raw || {}, canonical: x.mapped, status: x.status,
-    transform: { status: x.mapped ? 'DONE' : 'FAILED', issues: [] },
-    validation: { status: x.status === 'INVALID' ? 'INVALID' : x.status === 'NOT_PROCESSED' ? 'NOT_RUN' : 'VALID', issues: x.issues || [] },
-    dedup: { status: x.status === 'DUPLICATE' ? 'DUPLICATE_IN_BATCH' : x.status === 'REVIEW_REJECTED' ? 'REJECTED_REVIEW' : 'UNIQUE' },
-    primary: { status: 'NOT_ATTEMPTED', attempts: [] },
-  });
-  // Opens a batch: its rows (when not already here), mapping and history come from the server.
-  async function loadBatch(id) {
-    const d = await srv('GET', `/batches/${id}`, undefined, 'Loading batch…');
-    const b = S.approvals.find((x) => x.id === id) || (S.approvals.push(fromServer(d)), S.approvals[S.approvals.length - 1]);
-    fromServer(d, b);
-    b.history = d.history;
-    if (!b.dry) b.dry = { records: d.rows.map(rowRecord(b)), mappingRows: d.mapping_rows, dryRunId: d.validation_ref, mappingVersion: d.mapping_version };
-    return b;
+    S.audit.splice(0, S.audit.length, ...boot.audit); // the real log only, none of the demo history
   }
   const notSaved = (e) => { toast(e.code === 'SESSION' ? e.message : `Not saved. ${e.message}`, true); render(); };
+  const SC = window.ServerConsole({
+    UI, E, S, T, html, raw, num, fmtTime, table, pager, pagedList, empty, head, kpi, moreDetails, techDetails, fieldLabel, issueText, toast, go, render, srv, dis, roleName, nsrPill, manyCell, reviewVal, isOpen, offerFile, newWizard, sourcePicker, notSaved, expireSession,
+    toCsv: DB.toCsv, token: () => SRV.token, FILE_ICON, ICON_IMPORT, ICON_HISTORY, IMPORTS_SUB,
+  });
+  // The audit log as it is now, when an administrator opens it.
+  const loadAudit = () => srv('GET', '/audit', undefined, 'Loading the audit log…').then((list) => { S.audit.splice(0, S.audit.length, ...list); render(); }).catch(() => {});
   // Configuration changes run in the browser first (instant screen), then on the server, which checks them
   // again and saves them. If the server refuses, the saved configuration is loaded back.
   for (const op of ['addSource', 'updateSource', 'setSourceEnabled', 'removeSource', 'publishMapping', 'updateDestination']) {
@@ -2001,7 +1758,6 @@
     UI.user = { email: user.email, name: user.name };
     E.state.user = user.email;
     E.setRole(user.role);
-    UI.nsr.operator = UI.nsr.operator || user.email;
     UI.page = allowedPage(UI.page);
   }
   function signIn() {
@@ -2027,8 +1783,10 @@
       const out = await srv('POST', '/login', { email, password: pw }, 'Signing in…');
       SRV.token = out.token;
       try { sessionStorage.setItem(TOKEN_KEY, out.token); sessionStorage.setItem(SESSION_KEY, out.user.email); } catch (_) { /* sign-in lasts until reload */ }
-      applyBootstrap(await srv('GET', '/bootstrap', undefined, 'Loading your workspace…'));
+      const boot = await srv('GET', '/bootstrap', undefined, 'Loading your workspace…');
+      applyBootstrap(boot);
       SRV.on = true;
+      SC.start(boot.ui);
       l.error = ''; l.email = '';
       UI.page = 'home';
       startSession(out.user);
@@ -2042,9 +1800,9 @@
   function signOut(quiet) {
     if (SRV.on && SRV.token && !quiet) srv('POST', '/logout', {}, null).catch(() => {});
     SRV.on = false; SRV.token = null;
+    SC.stop();
     try { sessionStorage.removeItem(SESSION_KEY); sessionStorage.removeItem(TOKEN_KEY); } catch (_) { /* nothing stored */ }
-    // Keys and per-page state belong to the person who signed in; none of it carries over.
-    Object.assign(UI.nsr, { key: '', submitKey: '', operator: '', cfg: null, households: null, deliveries: null, selected: [], preview: null, result: null, confirm: false, error: null, notes: {} });
+    // Per-page state belongs to the person who signed in; none of it carries over.
     Object.assign(UI, { user: null, page: 'home', modal: null, payloadView: null, wiz: newWizard(), pages: {}, expanded: new Set(), errOpen: null, toast: null, tview: 'list', batchId: null, batchReason: '' });
     E.setRole('INGESTION_OPERATOR');
   }
@@ -2068,7 +1826,7 @@
     const selStart = active && 'selectionStart' in active ? active.selectionStart : null;
     let content;
     UI.page = allowedPage(UI.page);
-    try { content = PAGE_FN[UI.page](); } catch (err) { console.error(err); content = html`<div class="callout crit"><b>This view failed to render.</b> ${err.message}</div>`; }
+    try { content = SRV.on && SC.pages[UI.page] ? SC.pages[UI.page]() : PAGE_FN[UI.page](); if (SRV.on && EXAMPLE_PAGES.includes(UI.page)) content = html`<div class="callout warn" role="note"><b>Example data.</b><div>These figures come from the built-in demonstration, not from your imports. Each batch page shows its own checks and reconciliation.</div></div>${content}`; } catch (err) { console.error(err); content = html`<div class="callout crit"><b>This view failed to render.</b> ${err.message}</div>`; }
     document.getElementById('app').innerHTML = shell(content).s;
     // Source names and descriptions come from configuration; on screen the product is just "DataBridge".
     const ORG = /NigeriaG2P|(?<![\w-])CCT(?![\w-])/;
@@ -2102,7 +1860,7 @@
     UI.booting = true;
     SRV.token = savedToken;
     probe.then((ok) => (ok ? srv('GET', '/bootstrap', undefined, null) : null)).then((boot) => {
-      if (boot) { applyBootstrap(boot); SRV.on = true; startSession(boot.user); if (wantPage) UI.page = allowedPage(wantPage); }
+      if (boot) { applyBootstrap(boot); SRV.on = true; SC.start(boot.ui); startSession(boot.user); if (wantPage) UI.page = allowedPage(wantPage); }
     }).catch(() => { /* session ended: sign in again */ }).then(() => { UI.booting = false; render(); });
   } else if (remembered && !savedToken) startSession(remembered);
   if (wantPage && !UI.booting) UI.page = allowedPage(wantPage);

@@ -24,7 +24,7 @@ function boot(opts) {
   const errors = [];
   w.console.error = (...a) => errors.push(a.join(' '));
   w.scrollTo = () => {};
-  for (const f of ['schema.js', 'engine.js', 'ui-terms.js', 'app.js']) w.eval(fs.readFileSync(path.join(ROOT, f), 'utf8'));
+  for (const f of ['schema.js', 'engine.js', 'ui-terms.js', 'server-ui.js', 'app.js']) w.eval(fs.readFileSync(path.join(ROOT, f), 'utf8'));
   const d = w.document;
   const $ = (sel) => d.querySelector(sel);
   const $$ = (sel) => [...d.querySelectorAll(sel)];
@@ -190,7 +190,7 @@ test('every Settings page still renders for administrators', { skip }, () => {
   u.role('PLATFORM_ADMIN');
   u.click('[data-act="nav"][data-arg="settings"]');
   const items = u.$$('main .choice [data-act="nav"]').map((b) => b.dataset.arg);
-  assert.deepEqual(items, ['sources', 'mapping', 'destinations', 'audit', 'security', 'recon', 'errors', 'quality', 'lineage', 'architecture']);
+  assert.deepEqual(items, ['sources', 'mapping', 'destinations', 'system', 'audit', 'security', 'recon', 'errors', 'quality', 'lineage', 'architecture']);
   for (const k of items) {
     u.click('[data-act="nav"][data-arg="settings"]');
     u.click(`main .choice [data-act="nav"][data-arg="${k}"]`);
@@ -202,75 +202,11 @@ test('every Settings page still renders for administrators', { skip }, () => {
   assert.deepEqual(u.errors, []);
 });
 
-test('Sent to NSIPA Registry: permitted roles only; check, review and send through the API with keys kept in page memory', { skip }, async () => {
+test('without a database the console is marked as a demo, and no record leaves the browser', { skip }, async () => {
   const u = boot();
   const calls = [];
-  const reply = (status, body) => ({ ok: status < 400, status, json: async () => body });
-  const households = [
-    { household_serial: 'HH-UI-0001', status: 'READY', members: 2, state_name: 'Oyo', lga_name: 'Ibadan North', errors: [], warnings: 3, latest_delivery: null },
-    { household_serial: 'HH-UI-0002', status: 'VALIDATION_FAILED', members: 2, state_name: 'Kano', lga_name: 'Dala', errors: ['CONSENT_NOT_GIVEN'], warnings: 0, latest_delivery: null },
-  ];
-  const delivery = { id: 'dlv-1', status: 'ACCEPTED', correlation_id: '02de528d45974727af21069c1a4ee429', attempt_count: 1, created_at: new Date().toISOString(), households: [{ household_serial: 'HH-UI-0001' }], registry_commit: 'NOT_CONFIRMED' };
-  let sent = false;
-  u.w.fetch = async (url, opts) => {
-    calls.push({ url, method: opts.method, headers: opts.headers, body: opts.body });
-    if (url.endsWith('/config')) return reply(200, { enabled: true });
-    if (url.endsWith('/households')) return reply(200, { items: households });
-    if (url.includes('/deliveries')) return reply(200, { items: sent ? [delivery] : [] });
-    if (url.endsWith('/preview')) return reply(200, { status: 'READY', view: 'masked', households: [{ household_serial: 'HH-UI-0001', status: 'READY', members: 2, errors: [], warnings: [{ code: 'NSR_DEFAULT_APPLIES', field: 'sponsor', message: 'not sent; NSR will record "FEDERAL_GOVERNMENT"' }] }], request: { method: 'POST', url: 'https://nsr.example/partner/ingest_data', format: 'single', body: { header: { sender_id: 'CCT_DATABRIDGE' }, message: { individual_sn: 'HH-UI-0001' } } } });
-    if (url.endsWith('/submit')) { sent = true; return reply(201, delivery); }
-    return reply(404, { error: { code: 'NOT_FOUND' } });
-  };
-  const type = (sel, v) => { const el = u.$(sel); el.value = v; el.dispatchEvent(new u.w.Event('input', { bubbles: true })); };
-  u.click('[data-act="nav"][data-arg="runs"]');
-  u.role('INGESTION_OPERATOR');
-  u.click('[data-act="nav"][data-arg="runs"]');
-  u.click('[data-act="tview"][data-arg="nsr"]');
-  type('#nsr-key', 'standard-key-ui');
-  await u.until(() => !u.button('Connect').disabled);
-  u.click(u.button('Connect'));
-  await u.until(() => /HH-UI-0001/.test(u.text()));
-  assert.match(u.text(), /Consent to share data was not given\./, 'blocked households say why, in plain words');
-  assert.ok(u.$('[data-act="nsr-toggle"][data-arg="HH-UI-0002"]').disabled);
-  u.click('[data-act="nsr-toggle"][data-arg="HH-UI-0001"]');
-  u.click(u.button('Check Selected'));
-  await u.until(() => /2\. Review/.test(u.text()));
-  assert.ok(u.$$('details.more summary').some((s) => /Show the request the NSIPA Registry will receive/.test(s.textContent)), 'payload behind an expandable section');
-  assert.ok(u.$('[data-act="nsr-submit"]').disabled, 'needs the submit key, a name and the confirmation tick');
-  type('#nsr-submit-key', 'submit-key-ui');
-  type('#nsr-operator', 'operator.ui');
-  await new Promise((r) => setTimeout(r, 250));
-  const tick = u.$('#nsr-confirm'); tick.checked = true; tick.dispatchEvent(new u.w.Event('change', { bubbles: true }));
-  assert.ok(!u.$('[data-act="nsr-submit"]').disabled);
-  u.click(u.$('[data-act="nsr-submit"]'));
-  await u.until(() => /Sent\. The NSIPA Registry received the message\./.test(u.text()));
-  assert.match(u.text(), /02de528d45974727af21069c1a4ee429/);
-  assert.match(u.text(), /confirm them in the registry/, 'an ACK is not presented as registry creation');
-  const submit = calls.find((c) => c.url.endsWith('/submit'));
-  assert.deepEqual([submit.headers['X-API-Key'], submit.headers['X-Operator-Id'], JSON.parse(submit.body)], ['submit-key-ui', 'operator.ui', { household_serial: 'HH-UI-0001', confirm: true }]);
-  assert.ok(calls.filter((c) => !c.url.endsWith('/submit')).every((c) => c.headers['X-API-Key'] === 'standard-key-ui'), 'reads use the standard key');
-  const stored = JSON.stringify({ ...u.w.localStorage }) + JSON.stringify({ ...u.w.sessionStorage });
-  assert.doesNotMatch(stored, /submit-key-ui|standard-key-ui/, 'keys are never stored');
-  assert.ok(!u.$('#role'), 'no role switcher: the account decides the role');
-  assert.ok(!u.failed());
-  assert.deepEqual(u.errors, []);
-});
-
-test('after a transfer, Save to Server pushes each record, then Sent to NSIPA Registry opens on the server list', { skip }, async () => {
-  const u = boot();
-  const pushed = [];
-  const reply = (status, body) => ({ ok: status < 400, status, json: async () => body });
-  let keyOk = false;
-  u.w.fetch = async (url, opts) => {
-    if (url === '/api/v1/records') {
-      if (!keyOk) return reply(401, { error: { code: 'UNAUTHORISED', message: 'no' } });
-      pushed.push(JSON.parse(opts.body));
-      return reply(201, { status: 'CREATED' });
-    }
-    if (url.endsWith('/config')) return reply(200, { enabled: true });
-    if (url.endsWith('/households')) return reply(200, { items: [{ household_serial: pushed[0].nsr_household_serial, status: 'READY', members: 1, errors: [], warnings: 0, latest_delivery: null }] });
-    return reply(200, { items: [] });
-  };
+  u.w.fetch = async (url) => { calls.push(String(url)); return { ok: false, status: 500, json: async () => ({}) }; };
+  assert.match(u.$('.appbar').textContent, /Demo only/);
   u.click('[data-act="nav"][data-arg="ingest"]');
   u.click('[data-act="wiz-source"][data-arg="SRC-LGA-UPLOAD"]');
   u.click(u.$('[data-act="wiz-sample"]'));
@@ -278,112 +214,13 @@ test('after a transfer, Save to Server pushes each record, then Sent to NSIPA Re
   const ack = u.$('#wiz-ack');
   if (ack) { ack.checked = true; ack.dispatchEvent(new u.w.Event('change', { bubbles: true })); }
   u.transfer();
-  await u.until(() => u.$('[data-act="wiz-save"]'), 30000);
-  assert.ok(u.$('[data-act="wiz-save"]').disabled, 'needs the API key');
-  const key = u.$('#wiz-api-key'); key.value = 'wrong-key'; key.dispatchEvent(new u.w.Event('input', { bubbles: true }));
-  await u.until(() => !u.$('[data-act="wiz-save"]').disabled);
-  u.click('[data-act="wiz-save"]');
-  await u.until(() => /The API key was not accepted\./.test(u.text()));
-  assert.equal(pushed.length, 0);
-  keyOk = true;
-  u.click('[data-act="wiz-save"]');
-  await u.until(() => /records saved\./.test(u.text()));
-  assert.ok(pushed.length > 0);
-  assert.ok(pushed.every((r) => /^UPL-/.test(r.internal_record_id) && r.synthetic === true), 'stable IDs, never the browser master sequence');
-  u.click('[data-act="wiz-open-nsr"]');
-  await u.until(() => new RegExp(pushed[0].nsr_household_serial).test(u.text()));
-  assert.ok(!u.failed());
-  assert.deepEqual(u.errors, []);
-});
-
-test('leaving a finished transfer without saving does not lose it: Connect on Sent to NSIPA Registry saves it first', { skip }, async () => {
-  const u = boot();
-  const order = [];
-  const pushed = [];
-  const reply = (status, body) => ({ ok: status < 400, status, json: async () => body });
-  u.w.fetch = async (url, opts) => {
-    order.push(url);
-    if (url === '/api/v1/records') { pushed.push(JSON.parse(opts.body)); return reply(201, { status: 'CREATED' }); }
-    if (url.endsWith('/config')) return reply(200, { enabled: true });
-    if (url.endsWith('/households')) return reply(200, { items: [{ household_serial: pushed[0].nsr_household_serial, status: 'READY', members: 1, errors: [], warnings: 0, latest_delivery: null }] });
-    return reply(200, { items: [] });
-  };
-  const type = (sel, v) => { const el = u.$(sel); el.value = v; el.dispatchEvent(new u.w.Event('input', { bubbles: true })); };
-  u.click('[data-act="nav"][data-arg="ingest"]');
-  u.click('[data-act="wiz-source"][data-arg="SRC-LGA-UPLOAD"]');
-  u.click(u.$('[data-act="wiz-sample"]'));
-  await u.until(() => u.$('[data-act="wiz-start"]'));
-  const ack = u.$('#wiz-ack');
-  if (ack) { ack.checked = true; ack.dispatchEvent(new u.w.Event('change', { bubbles: true })); }
-  u.transfer();
-  await u.until(() => u.$('[data-act="wiz-save"]'), 30000);
-  u.click('[data-act="wiz-done"]');
-  assert.equal(pushed.length, 0, 'nothing is saved without a key');
+  await u.until(() => /Transfer (completed|processing)/.test(u.text()), 30000);
   u.click('[data-act="nav"][data-arg="runs"]');
   u.click('[data-act="tview"][data-arg="nsr"]');
-  assert.match(u.text(), /uploaded records are not on the server yet/, 'the screen says so before Connect');
-  type('#nsr-key', 'standard-key-ui');
-  await u.until(() => !u.button('Connect').disabled);
-  u.click(u.button('Connect'));
-  await u.until(() => new RegExp(pushed.length ? pushed[0].nsr_household_serial : 'never').test(u.text()));
-  assert.ok(order.indexOf('/api/v1/records') < order.findIndex((x) => x.endsWith('/households')), 'saved before the list is read');
-  assert.match(u.text(), /records saved\./);
-  assert.doesNotMatch(u.text(), /not on the server yet/);
-  const count = pushed.length;
-  u.click(u.button('Refresh'));
-  await sleep(300);
-  assert.equal(pushed.length, count, 'a saved transfer is not sent again');
-  assert.ok(!u.failed());
-  assert.deepEqual(u.errors, []);
-});
-
-test('with the keys entered on the approved batch, transferring saves and queues it, and Send History records it', { skip }, async () => {
-  const u = boot();
-  const calls = [];
-  const reply = (status, body) => ({ ok: status < 400, status, json: async () => body });
-  const at = new Date().toISOString();
-  u.w.fetch = async (url, opts) => {
-    calls.push({ url, headers: opts.headers, body: opts.body && JSON.parse(opts.body) });
-    if (url === '/api/v1/records') return reply(201, { status: 'CREATED' });
-    if (url.endsWith('/submit/auto')) return reply(202, { queued_households: 2, deliveries: [{ id: 'dlv-1' }], skipped: [{ household_serial: 'HH-SKIP', codes: ['ALREADY_ACCEPTED'] }] });
-    if (url.endsWith('/config')) return reply(200, { enabled: true, auto_send: true });
-    if (url.endsWith('/households')) return reply(200, { items: [] });
-    if (url.includes('/deliveries')) return reply(200, { items: [{ id: 'dlv-1', status: 'ACCEPTED', origin: 'auto', source: 'Test source', created_by: 'operator.ui', created_at: at, first_attempt_at: at, last_attempt_at: at, record_count: 1, attempt_count: 1, correlation_id: 'ref-123', message_id: 'm-1', households: [{ household_serial: 'HH-A', record_ids: ['REC-A1'] }] }] });
-    return reply(404, { error: { code: 'NOT_FOUND' } });
-  };
-  const type = (sel, v) => { const el = u.$(sel); el.value = v; el.dispatchEvent(new u.w.Event('input', { bubbles: true })); };
-  u.click('[data-act="nav"][data-arg="ingest"]');
-  u.click('[data-act="wiz-source"][data-arg="SRC-LGA-UPLOAD"]');
-  u.click(u.$('[data-act="wiz-sample"]'));
-  await u.until(() => u.$('[data-act="wiz-start"]'));
-  assert.ok(!u.$('#wiz-send-key'), 'keys are asked for at transfer, after approval');
-  const ack = u.$('#wiz-ack');
-  if (ack) { ack.checked = true; ack.dispatchEvent(new u.w.Event('change', { bubbles: true })); }
-  u.approveAndOpen();
-  type('#wiz-send-key', 'standard-key-ui');
-  await sleep(150);
-  type('#wiz-send-submit-key', 'submit-key-ui');
-  await sleep(150);
-  type('#wiz-send-operator', 'operator.ui');
-  await sleep(150);
-  u.click('[data-act="batch-transfer"]');
-  await u.until(() => /queued for the NSIPA Registry/.test(u.text()), 30000);
-  const records = calls.filter((c) => c.url === '/api/v1/records');
-  const auto = calls.find((c) => c.url.endsWith('/submit/auto'));
-  assert.ok(records.length > 0 && calls.indexOf(auto) > calls.indexOf(records[records.length - 1]), 'saved first, then queued');
-  assert.equal(records[0].headers['X-API-Key'], 'standard-key-ui');
-  assert.equal(auto.headers['X-API-Key'], 'submit-key-ui');
-  assert.equal(auto.headers['X-Operator-Id'], 'operator.ui');
-  assert.equal(new Set(auto.body.household_serials).size, auto.body.household_serials.length);
-  assert.match(u.text(), /you can close this page/);
-  assert.match(u.text(), /HH-SKIP: Already sent and received by the NSIPA Registry\./, 'skipped households say why');
-  u.click('[data-act="wiz-open-nsr"]');
-  await u.until(() => /Send History/.test(u.text()) && /ref-123/.test(u.text()));
-  assert.match(u.text(), /Automatic/);
-  assert.match(u.text(), /operator\.ui/);
-  assert.match(u.text(), /REC-A1/, 'each record can be traced');
-  u.click('[data-act="nsr-history-csv"]');
-  assert.ok(!u.failed());
+  assert.match(u.text(), /Demo only: nothing is sent/);
+  assert.deepEqual(calls, []);
+  const code = fs.readFileSync(path.join(ROOT, 'app.js'), 'utf8') + fs.readFileSync(path.join(ROOT, 'server-ui.js'), 'utf8');
+  assert.doesNotMatch(code, /\/api\/v1\/(records|nsr)/, 'the console has no path that saves or sends records');
   assert.deepEqual(u.errors, []);
 });
 
@@ -454,41 +291,6 @@ test('the pager moves between pages, keeps its place, and returns to page 1 when
   status('');
   assert.equal(info(), 'Showing 1-8 of 17');
   assert.equal(firstDate(), top, 'newest first');
-  assert.deepEqual(u.errors, []);
-});
-
-test('Send History folds long household lists to two and "+N more", and expands them in place', { skip }, async () => {
-  const u = boot();
-  const reply = (status, body) => ({ ok: status < 400, status, json: async () => body });
-  const at = (m) => new Date(Date.UTC(2026, 10, 1, 10, m)).toISOString();
-  const d = (i, n) => ({ id: `dlv-${i}`, status: 'ACCEPTED', origin: 'auto', source: 'Test', created_by: 'op', created_at: at(i), first_attempt_at: at(i), last_attempt_at: at(i), record_count: n, attempt_count: 1, correlation_id: `ref-${i}`, households: Array.from({ length: n }, (_, k) => ({ household_serial: `HH-2702${i}${k}`, record_ids: [`R-${i}-${k}-a`, `R-${i}-${k}-b`, `R-${i}-${k}-c`] })) });
-  const deliveries = [d(1, 5)].concat(Array.from({ length: 10 }, (_, i) => d(i + 2, 1)));
-  u.w.fetch = async (url) => {
-    if (url.endsWith('/config')) return reply(200, { enabled: true });
-    if (url.endsWith('/households')) return reply(200, { items: [] });
-    if (url.includes('/deliveries')) return reply(200, { items: deliveries });
-    return reply(404, { error: { code: 'NOT_FOUND' } });
-  };
-  u.click('[data-act="nav"][data-arg="runs"]');
-  u.click('[data-act="tview"][data-arg="nsr"]');
-  const key = u.$('#nsr-key'); key.value = 'k'; key.dispatchEvent(new u.w.Event('input', { bubbles: true }));
-  await u.until(() => !u.button('Connect').disabled);
-  u.click(u.button('Connect'));
-  await u.until(() => /Send History/.test(u.text()));
-  assert.match(u.text(), /Showing 1-8 of 11/, 'Send History pages');
-  assert.ok(!u.$('[data-act="cell-toggle"][data-arg="hist:dlv-1"]'), 'newest first: the oldest send is on page 2');
-  u.click(u.$$('main .pager button').find((b) => b.textContent.trim() === 'Next'));
-  const cell = () => u.$('[data-act="cell-toggle"][data-arg="hist:dlv-1"]');
-  assert.equal(cell().textContent, 'HH-270210, HH-270211 ... +3 more');
-  assert.equal(cell().getAttribute('aria-expanded'), 'false');
-  u.click(cell());
-  assert.equal(cell().textContent, 'HH-270210, HH-270211, HH-270212, HH-270213, HH-270214');
-  assert.ok(cell().closest('td').classList.contains('open'));
-  u.click(cell());
-  assert.equal(cell().textContent, 'HH-270210, HH-270211 ... +3 more', 'a second click folds it back');
-  assert.ok(u.$('[data-act="cell-toggle"][data-arg^="hist-rec:"]'), 'record IDs fold the same way');
-  assert.match(u.text(), /NSIPA Registry reference/);
-  assert.doesNotMatch(u.text(), /(?<![\w-])NSR(?![\w-])/);
   assert.deepEqual(u.errors, []);
 });
 

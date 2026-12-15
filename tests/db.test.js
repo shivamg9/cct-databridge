@@ -7,7 +7,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 
-const { skip, startServer } = require('./helpers/pg.js');
+const { skip, startServer, pageFetch } = require('./helpers/pg.js');
 const { people, csv } = require('../scripts/make-households.js');
 let JSDOM = null;
 try { ({ JSDOM } = require('jsdom')); } catch (_) { /* browser test skipped */ }
@@ -66,16 +66,18 @@ test('console API: a batch is checked by the server, then approved by another pe
 test('console in the browser: changes are saved to PostgreSQL and survive a reload', { skip: skip || (JSDOM ? false : 'jsdom not installed') }, async () => {
   const t = await freshServer();
   const ROOT = path.join(__dirname, '../prototype');
+  const windows = []; // closed at the end: the pages poll the server
   const boot = (storage) => {
     const src = fs.readFileSync(path.join(ROOT, 'index.html'), 'utf8').replace(/<script src="[^"]+"><\/script>/g, '');
     const dom = new JSDOM(`<!doctype html><html><head></head><body>${src}</body></html>`, { runScripts: 'outside-only', pretendToBeVisual: true, url: 'http://localhost/index.html' });
     const w = dom.window;
+    windows.push(w);
     const errors = [];
     w.console.error = (...a) => errors.push(a.join(' '));
     w.scrollTo = () => {};
-    w.fetch = (u, o) => fetch(t.base + u, o);
+    w.fetch = pageFetch(w, t.base);
     if (storage) for (const [k, v] of Object.entries(storage)) w.sessionStorage.setItem(k, v);
-    for (const f of ['schema.js', 'engine.js', 'ui-terms.js', 'app.js']) w.eval(fs.readFileSync(path.join(ROOT, f), 'utf8'));
+    for (const f of ['schema.js', 'engine.js', 'ui-terms.js', 'server-ui.js', 'app.js']) w.eval(fs.readFileSync(path.join(ROOT, f), 'utf8'));
     const $ = (s) => w.document.querySelector(s);
     const $$ = (s) => [...w.document.querySelectorAll(s)];
     const click = (s) => { const el = typeof s === 'string' ? $(s) : s; assert.ok(el, `missing ${s}`); el.dispatchEvent(new w.MouseEvent('click', { bubbles: true })); };
@@ -110,5 +112,5 @@ test('console in the browser: changes are saved to PostgreSQL and survive a relo
     r.click('main [data-act="nav"][data-arg="sources"]');
     assert.match(r.text(), /Plateau State Registry/, 'the rename is there after a reload');
     assert.deepEqual(u.errors.concat(r.errors), []);
-  } finally { await t.close(); }
+  } finally { for (const w of windows) w.close(); await t.close(); }
 });

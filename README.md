@@ -244,7 +244,8 @@ cct-databridge/
   docker-compose.yml   local stack; .env.example lists the one setting (DATABRIDGE_API_KEY)
   prototype/
     index.html         shell, styles, injected Mermaid diagrams
-    app.js             UI (vanilla JS, escaped templating)
+    app.js             UI (vanilla JS, escaped templating); demo pages without a database
+    server-ui.js       UI pages for database mode: upload, batch status, approval
     ui-terms.js        operator labels for every engine code, status, stage and audit action
     engine.js          simulation engine: pure logic, runs in browser and Node
     schema.js          GENERATED canonical schema + code lists

@@ -64,4 +64,15 @@ async function startServer(env, opts) {
   return { server, base, call, login, upload, reach, push, files, cfg, db: cfg.db, close };
 }
 
-module.exports = { skip, openFresh, startServer };
+// fetch for a jsdom page. After w.close() an answer that is still on its way never reaches the page.
+function pageFetch(w, base) {
+  let open = true;
+  const close = w.close.bind(w);
+  w.close = () => { open = false; close(); };
+  return (u, o) => new Promise((ok, no) => {
+    fetch(base + u, o).then(async (r) => { const body = Buffer.from(await r.arrayBuffer()); return { ok: r.ok, status: r.status, headers: r.headers, text: async () => body.toString(), json: async () => JSON.parse(body.toString()), blob: async () => new Blob([body]) }; })
+      .then((r) => { if (open) ok(r); }, (e) => { if (open) no(e); });
+  });
+}
+
+module.exports = { skip, openFresh, startServer, pageFetch };
