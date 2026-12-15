@@ -21,6 +21,7 @@ const INFRA = {
   DATABRIDGE_FILE_STORE_PATH: [text('/data/files'), 'Folder for uploaded files'],
   DATABRIDGE_UPLOAD_MAX_BYTES: [int(209715200, 1024, 10737418240), 'Largest upload, in bytes'],
   DATABRIDGE_UPLOAD_MAX_ROWS: [int(1000000, 1), 'Most rows in one file'],
+  DATABRIDGE_UPLOAD_MAX_ROW_BYTES: [int(1048576, 1024), 'Largest single row, in bytes (stops a file with a missing quote)'],
   DATABRIDGE_UPLOAD_TYPES: [list(['csv', 'xlsx'], new Set(['csv', 'xlsx'])), 'File types accepted'],
   DATABRIDGE_XLSX_MAX_UNPACKED_BYTES: [int(2147483648, 1048576, 1099511627776), 'Largest unpacked Excel content, in bytes (stops ZIP bombs)'],
   DATABRIDGE_XLSX_MAX_STRINGS_BYTES: [int(67108864, 65536), 'Largest Excel shared-text table held in memory, in bytes'],

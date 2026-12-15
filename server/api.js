@@ -34,6 +34,8 @@ const { createDeliveryStore } = require('./integrations/nsr/delivery-store.js');
 const { createNsrService, NsrError } = require('./integrations/nsr/delivery-service.js');
 const { createConsole } = require('./console.js');
 const { settingsFromEnv, createSettings, purgeDelayMs } = require('./etl/settings.js');
+const { createPipeline } = require('./etl/pipeline.js');
+const { EtlError } = require('./etl/errors.js');
 
 const MAX_BODY = 64 * 1024;
 const LOOPBACK = new Set(['127.0.0.1', '::1', 'localhost']);
@@ -86,7 +88,7 @@ function createServer(opts) {
   const deliveries = opts.deliveries || createDeliveryStore(opts.nsrDeliveryFile, opts.nsrDeliveryFile ? `${opts.nsrDeliveryFile}.audit.jsonl` : null);
   const nsr = createNsrService({ cfg: nsrCfg, records: store, deliveries, log: opts.log, now: opts.now, send: opts.nsrSend });
   // Console API: only with a database. Without one the console works in the browser alone (nothing is saved).
-  const consoleApi = opts.db ? createConsole({ db: opts.db, log: opts.log, settings: opts.settings, nsrCfg }) : null;
+  const consoleApi = opts.db ? createConsole({ db: opts.db, log: opts.log, settings: opts.settings, nsrCfg, pipeline: opts.pipeline }) : null;
 
   function send(res, status, body, headers) {
     res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Trace-Id': res.traceId, ...(headers || {}) });
@@ -140,15 +142,23 @@ function createServer(opts) {
   }
 
   // Push and pull are kept as separate handlers.
-  function handlePush(req, res) {
-    readJson(req, res, (body) => {
-      const out = pushRecord(store, body, { mode });
+  function handlePush(req, res, level) {
+    const answer = (out) => {
       if (!out.ok) {
         const shape = out.errors.some((e) => e.code === 'INVALID_BODY' || e.code === 'UNKNOWN_FIELD');
         return fail(res, shape ? 400 : 422, shape ? 'INVALID_REQUEST' : 'VALIDATION_FAILED', 'Record rejected; nothing was stored', out.errors);
       }
       const { ok, ...result } = out;
-      send(res, out.status === 'CREATED' ? 201 : 200, result);
+      return send(res, out.status === 'CREATED' ? 201 : 200, result);
+    };
+    readJson(req, res, (body) => {
+      // With a database, a pushed record joins a batch that needs approval like any other.
+      if (!opts.pipeline) return answer(pushRecord(store, body, { mode }));
+      return opts.pipeline.extract.push(body, level).then(answer).catch((e) => {
+        if (e instanceof EtlError) return fail(res, e.status, e.code, e.message);
+        console.error(res.traceId, e);
+        return fail(res, 500, 'INTERNAL_ERROR', 'Unexpected error; quote the trace ID when reporting it');
+      });
     });
   }
 
@@ -233,7 +243,7 @@ function createServer(opts) {
       const level = access(req);
       if (!level) return fail(res, 401, 'UNAUTHORISED', 'Missing or invalid X-API-Key');
       if (isNsr) return handleNsr(req, res, url, level);
-      if (req.method === 'POST') return handlePush(req, res);
+      if (req.method === 'POST') return handlePush(req, res, level);
       if (req.method === 'GET') return handlePull(req, res, url, level);
       res.setHeader('Allow', 'GET, POST');
       return fail(res, 405, 'METHOD_NOT_ALLOWED', 'Use POST to push or GET to pull');
@@ -248,6 +258,7 @@ function createServer(opts) {
   server.console = consoleApi;
   nsr.start();
   server.on('close', () => nsr.stop());
+  if (opts.pipeline) opts.pipeline.start();
   return server;
 }
 
@@ -279,9 +290,10 @@ async function withDatabase(cfg) {
   const schedule = () => { timer = setTimeout(() => purge().then(schedule), purgeDelayMs(cfg.etl.infra, new Date())); timer.unref(); };
   if (!cfg.etl.infra.DATABRIDGE_PURGE_AT) await purge();
   schedule();
+  const pipeline = createPipeline({ db, settings, mode: cfg.mode, log: cfg.log });
   const closeDb = db.close;
-  db.close = () => { clearTimeout(timer); return closeDb(); };
-  return { ...cfg, db, settings, store, deliveries };
+  db.close = async () => { clearTimeout(timer); await pipeline.stop(); return closeDb(); };
+  return { ...cfg, db, settings, pipeline, store, deliveries };
 }
 
 if (require.main === module) {

@@ -8,6 +8,7 @@ const SCHEMA = require('../prototype/schema.js');
 const DB = require('../prototype/engine.js');
 const { checkPassword } = require('./db.js');
 const { transition, created, TransitionError } = require('./etl/statuses.js');
+const { EtlError } = require('./etl/errors.js');
 const { describeConfig } = require('./integrations/nsr/config.js');
 
 const SESSION_IDLE_MS = 8 * 3600 * 1000;
@@ -21,7 +22,7 @@ class ConsoleError extends Error { constructor(status, code, message) { super(me
 const can = (role, perm) => !!(DB.ROLES[role] && DB.ROLES[role].perms.includes(perm));
 const iso = (t) => (t ? new Date(t).toISOString() : null);
 
-function createConsole({ db, log, settings, nsrCfg }) {
+function createConsole({ db, log, settings, nsrCfg, pipeline }) {
   const sessions = new Map();     // token -> { email, name, role, seen }
   const failures = new Map();     // email -> { n, until }: 5 wrong passwords lock the account for 5 minutes
 
@@ -95,7 +96,7 @@ function createConsole({ db, log, settings, nsrCfg }) {
     validation_ref: r.validation_ref, sim: r.sim || {}, status: r.status,
     counts: { received: r.rows_uploaded, passed: r.rows_passed, issues: r.rows_with_issues, excluded: r.rows_excluded },
     submitted_by: r.submitted_by, submitted_at: iso(r.submitted_at), decided_by: r.decided_by, decided_at: iso(r.decided_at), decision_reason: r.decision_reason || '',
-    reject_route: r.reject_route, stop_reason: r.stop_reason, parent_batch_id: r.parent_batch_id,
+    reject_route: r.reject_route, stop_reason: r.stop_reason, parent_batch_id: r.parent_batch_id, origin: r.origin, stage_counts: r.stage_counts,
     transfer_ref: r.transfer_ref, transferred_by: r.transferred_by, transferred_at: iso(r.transferred_at), transfer_result: r.transfer_result,
   });
   const actor = (s) => ({ actor: s.email, role: s.role, origin: 'console' });
@@ -141,6 +142,16 @@ function createConsole({ db, log, settings, nsrCfg }) {
       await transition(db, t, id, 'TRANSFORMED', actor(s), { detail: `${counts.passed} of ${counts.received} records passed · validation ${b.validation_ref || '-'}` });
       return meta(await transition(db, t, id, 'PENDING_APPROVAL', actor(s)));
     });
+  }
+
+  // A file as multipart/form-data, or a pull from an API source. Both return the new batch at once.
+  async function upload(s, req, q) {
+    need(s, 'run.start');
+    return meta(await batchRow(db.q, await pipeline.extract.receiveUpload(req, q, actor(s))));
+  }
+  async function pull(s, b) {
+    need(s, 'run.start');
+    return meta(await batchRow(db.q, await pipeline.extract.pullSource(String(b.source_id || ''), b.sim, actor(s))));
   }
 
   async function detail(s, id) {
@@ -243,6 +254,8 @@ function createConsole({ db, log, settings, nsrCfg }) {
     ['PUT', /^\/settings$/, true, (s, b) => saveSettings(s, b)],
     ['POST', /^\/audit$/, true, (s, b) => addAudit(s, b)],
     ['GET', /^\/audit$/, true, (s, b, p, q) => { need(s, 'audit.view'); return db.listAudit({ limit: Math.min(2000, Number(q.limit) || 500) }); }],
+    ['POST', /^\/uploads$/, true, (s, b, p, q, req) => upload(s, req, q), 'raw'],
+    ['POST', /^\/pulls$/, true, (s, b) => pull(s, b)],
     ['POST', /^\/batches$/, true, (s, b) => submit(s, b)],
     ['GET', /^\/batches\/(BAT-[0-9]{8}-[0-9]{4,10})$/, true, (s, b, p) => detail(s, p[0])],
     ['POST', /^\/batches\/(BAT-[0-9]{8}-[0-9]{4,10})\/decision$/, true, (s, b, p) => decide(s, p[0], b)],
@@ -255,18 +268,18 @@ function createConsole({ db, log, settings, nsrCfg }) {
     const sub = url.pathname.slice('/api/v1/console'.length);
     const route = ROUTES.find(([m, re]) => m === req.method && re.test(sub));
     if (!route) return fail(res, ROUTES.some(([, re]) => re.test(sub)) ? 405 : 404, 'NOT_FOUND', 'No such endpoint');
-    const [, re, auth, fn] = route;
+    const [, re, auth, fn, body] = route;
     const go = (body) => {
       Promise.resolve().then(() => {
         const s = auth ? session(req) : null;
         return fn(s, body, sub.match(re).slice(1), Object.fromEntries(url.searchParams), req);
       }).then((out) => send(res, 200, out)).catch((e) => {
-        if (e instanceof ConsoleError || e instanceof TransitionError) return fail(res, e.status, e.code, e.message);
+        if (e instanceof ConsoleError || e instanceof TransitionError || e instanceof EtlError) { req.resume(); return fail(res, e.status, e.code, e.message); }
         (log || console.error)(`${res.traceId} console error: ${e.stack || e.message}`);
         return fail(res, 500, 'INTERNAL_ERROR', 'Unexpected error; quote the trace ID when reporting it');
       });
     };
-    if (req.method === 'GET') return go({});
+    if (req.method === 'GET' || body === 'raw') return go({}); // raw: the handler reads the request itself
     return readJson(req, res, go, 16 * 1024 * 1024);
   }
 

@@ -1,6 +1,9 @@
 // Shared by the PostgreSQL tests. TEST_DATABASE_URL names a database they may wipe.
 'use strict';
 const URL_ = process.env.TEST_DATABASE_URL;
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 const skip = URL_ ? false : 'TEST_DATABASE_URL not set';
 
 async function wipe(prepare) {
@@ -24,9 +27,10 @@ async function openFresh(prepare) {
 
 // A running server on a fresh database. env adds to the configuration; opts go to createServer.
 async function startServer(env, opts) {
-  await wipe();
+  await wipe(opts && opts.prepare);
+  const files = fs.mkdtempSync(path.join(os.tmpdir(), 'databridge-files-'));
   const { createServer, configFromEnv, withDatabase } = require('../../server/api.js');
-  const cfg = await withDatabase({ ...configFromEnv({ DATABASE_URL: URL_, ...env }, []), log: () => {} });
+  const cfg = await withDatabase({ ...configFromEnv({ DATABASE_URL: URL_, DATABRIDGE_FILE_STORE_PATH: files, DATABRIDGE_WORKER_POLL_MS: '50', ...env }, []), log: () => {} });
   const server = createServer({ ...cfg, ...opts });
   await new Promise((ok) => server.listen(0, '127.0.0.1', ok));
   const base = `http://127.0.0.1:${server.address().port}`;
@@ -35,8 +39,29 @@ async function startServer(env, opts) {
     return { status: res.status, body: await res.json() };
   };
   const login = async (name) => (await call('POST', '/login', { email: `${name}@databridge.com`, password: `${name[0].toUpperCase()}${name.slice(1)}@123` })).body.token;
-  const close = async () => { await new Promise((ok) => server.close(ok)); await cfg.store.flush(); await cfg.deliveries.flush(); await cfg.db.close(); };
-  return { server, base, call, login, cfg, db: cfg.db, close };
+  // Uploads text (or a Buffer) as a file. Returns the new batch.
+  const upload = async (token, name, content, query) => {
+    const form = new FormData();
+    form.append('file', new Blob([content]), name);
+    const res = await fetch(`${base}/api/v1/console/uploads?${new URLSearchParams({ source_id: 'SRC-LGA-UPLOAD', ...query })}`, { method: 'POST', headers: { Authorization: `Bearer ${token}` }, body: form });
+    return { status: res.status, body: await res.json() };
+  };
+  // Waits until the batch has one of the statuses, and fails with the reason if it ends somewhere else.
+  const reach = async (id, ...statuses) => {
+    for (let i = 0; i < 600; i++) {
+      const b = (await cfg.db.q('SELECT * FROM control.import_batch WHERE id = $1', [id])).rows[0];
+      if (statuses.includes(b.status)) return b;
+      if (b.status === 'STOPPED') throw new Error(`${id} stopped: ${b.stop_reason}`);
+      await new Promise((ok) => setTimeout(ok, 50));
+    }
+    throw new Error(`${id} did not reach ${statuses}: ${JSON.stringify((await cfg.db.q('SELECT status, (SELECT json_agg(j) FROM control.job j WHERE batch_id = b.id) AS jobs FROM control.import_batch b WHERE id = $1', [id])).rows[0])}`);
+  };
+  const push = async (record, key) => {
+    const res = await fetch(`${base}/api/v1/records`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...(key ? { 'X-API-Key': key } : {}) }, body: JSON.stringify(record) });
+    return { status: res.status, body: await res.json() };
+  };
+  const close = async () => { await new Promise((ok) => server.close(ok)); await cfg.store.flush(); await cfg.deliveries.flush(); await cfg.db.close(); fs.rmSync(files, { recursive: true, force: true, maxRetries: 5 }); };
+  return { server, base, call, login, upload, reach, push, files, cfg, db: cfg.db, close };
 }
 
 module.exports = { skip, openFresh, startServer };

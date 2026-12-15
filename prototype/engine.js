@@ -760,8 +760,10 @@
     }
 
     // ---- file upload security ------------------------------------------------
-    const UPLOAD_LIMIT = 5 * 1024 * 1024;
-    function validateUpload(meta) {
+    // limits: { maxBytes, types } from the server settings; without them, the limits of the browser demo.
+    const DEMO_UPLOAD = { maxBytes: 5 * 1024 * 1024, types: ['csv', 'xlsx'] };
+    function validateUpload(meta, limits) {
+      const { maxBytes, types } = limits || DEMO_UPLOAD;
       // meta: { name, size, mime, headBytes: number[] (first 8 bytes) }
       const checks = [];
       const add = (name, ok, detail) => checks.push({ name, ok, detail });
@@ -769,8 +771,8 @@
       const safeName = rawName.replace(/^.*[\\/]/, '').replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 120);
       add('File name sanitised', true, rawName === safeName ? safeName : `stored as ${safeName} (path or unsafe characters removed)`);
       const ext = (safeName.match(/\.([A-Za-z0-9]+)$/) || [, ''])[1].toLowerCase();
-      add('Extension allow-list (.csv, .xlsx)', ['csv', 'xlsx'].includes(ext), ext ? `.${ext}` + (['xlsm', 'xls', 'xlsb'].includes(ext) ? ' (macro-capable or legacy formats are refused)' : '') : 'no extension');
-      add(`Size ≤ ${UPLOAD_LIMIT / 1024 / 1024} MB`, meta.size > 0 && meta.size <= UPLOAD_LIMIT, `${(meta.size / 1024).toFixed(1)} KB`);
+      add(`Extension allow-list (${types.map((t) => '.' + t).join(', ')})`, types.includes(ext), ext ? `.${ext}` + (['xlsm', 'xls', 'xlsb'].includes(ext) ? ' (macro-capable or legacy formats are refused)' : '') : 'no extension');
+      add(`Size ≤ ${Math.round(maxBytes / 1048576 * 10) / 10} MB`, meta.size > 0 && meta.size <= maxBytes, `${(meta.size / 1024).toFixed(1)} KB`);
       const hb = meta.headBytes || [];
       const isZip = hb[0] === 0x50 && hb[1] === 0x4b && hb[2] === 0x03 && hb[3] === 0x04;
       const isOle = hb[0] === 0xd0 && hb[1] === 0xcf;

@@ -13,6 +13,7 @@ data:
   DATABRIDGE_FILE_STORE_PATH: "/data/files"                    # Folder for uploaded files
   DATABRIDGE_UPLOAD_MAX_BYTES: "209715200"                     # Largest upload, in bytes
   DATABRIDGE_UPLOAD_MAX_ROWS: "1000000"                        # Most rows in one file
+  DATABRIDGE_UPLOAD_MAX_ROW_BYTES: "1048576"                   # Largest single row, in bytes (stops a file with a missing quote)
   DATABRIDGE_UPLOAD_TYPES: "csv,xlsx"                          # File types accepted
   DATABRIDGE_XLSX_MAX_UNPACKED_BYTES: "2147483648"             # Largest unpacked Excel content, in bytes (stops ZIP bombs)
   DATABRIDGE_XLSX_MAX_STRINGS_BYTES: "67108864"                # Largest Excel shared-text table held in memory, in bytes
